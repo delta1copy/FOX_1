@@ -1,0 +1,6 @@
+{
+  "name": "FOX AI",
+  "description": "Autonomous AI Agent, Research Engine, Science Workbench & Career Co-Pilot powered by Gemini & Mochi-Puff 3D",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
