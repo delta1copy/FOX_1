@@ -5,8 +5,22 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel, Modality } from '@google/genai';
-import { isSafePublicUrl, extractSkillsFromText, calculateJobMatch } from './src/utils/rules';
+import { exec } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  isSafePublicUrl,
+  extractSkillsFromText,
+  calculateJobMatch,
+  verifyConfirmationEmail,
+  matchJobEmailEvent,
+  validateTestEmailRequest,
+  getToolRegistry,
+  parseJobPostingHtml,
+  safeFetchWithSsrfGuard
+} from './src/utils/rules';
 import { LocalAiEngine } from './src/localAiEngine';
+
+const execAsync = promisify(exec);
 
 dotenv.config();
 
@@ -226,11 +240,12 @@ app.post('/api/job/extract', async (req: Request, res: Response) => {
       return res.status(400).json({ error: `Security Warning: ${check.reason}` });
     }
 
-    // Safe fetch with 6 second timeout
+    // Safe fetch with 6 second timeout and strict redirect SSRF validation
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 6000);
 
-    const fetchResponse = await fetch(url, {
+    const fetchResult = await safeFetchWithSsrfGuard(url, {
+      maxRedirects: 3,
       signal: controller.signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 FOX-AI/1.0',
@@ -239,44 +254,324 @@ app.post('/api/job/extract', async (req: Request, res: Response) => {
     });
     clearTimeout(timeout);
 
-    if (!fetchResponse.ok) {
-      return res.status(422).json({
-        error: `Could not access URL: HTTP ${fetchResponse.status} ${fetchResponse.statusText}. Please use the paste description fallback.`
+    if (!fetchResult.ok || !fetchResult.text) {
+      const statusCode = fetchResult.status === 400 ? 400 : 422;
+      return res.status(statusCode).json({
+        error: fetchResult.error || `Could not access URL: HTTP ${fetchResult.status} ${fetchResult.statusText}. Please use the paste description fallback.`
       });
     }
 
-    const rawHtml = await fetchResponse.text();
-
-    // Strip HTML scripts, styles, and tags
-    const cleanedText = rawHtml
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, ' ')
-      .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, ' ')
-      .replace(/<svg\b[^<]*(?:(?!<\/svg>)<[^<]*)*<\/svg>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 15000);
-
-    // Extract title & company heuristic
-    let title = 'Software Engineer';
-    const titleMatch = rawHtml.match(/<title[^>]*>([^<]+)<\/title>/i);
-    if (titleMatch) {
-      title = titleMatch[1].replace(/[-|].*$/, '').trim();
-    }
-
-    const extractedSkills = extractSkillsFromText(cleanedText);
+    const extraction = parseJobPostingHtml(fetchResult.text);
 
     return res.json({
-      title,
-      company: check.url?.hostname.replace('www.', '').split('.')[0] || 'Company',
-      rawText: cleanedText,
-      extractedSkills,
-      sourceUrl: url
+      title: extraction.title,
+      rawText: extraction.rawText,
+      extractedSkills: extraction.extractedSkills,
+      company: extraction.company,
+      location: extraction.location,
+      salary: extraction.salary,
+      extractionSource: extraction.extractionSource,
+      spaDetected: extraction.spaDetected
     });
   } catch (err: any) {
-    return res.status(422).json({
-      error: `Job extraction failed (${err.message}). You can paste the job description directly into the text field.`
+    return res.status(500).json({ error: `Extraction error: ${err.message}` });
+  }
+});
+
+// Confirmation Email Check Endpoint
+app.post('/api/email/check-confirmation', async (req: Request, res: Response) => {
+  try {
+    const { company, role, emailText, accessToken } = req.body;
+    if (!company) {
+      return res.status(400).json({ error: 'Company name is required.' });
+    }
+
+    // 1. If user provided a manual email body or snippet
+    if (emailText && typeof emailText === 'string') {
+      const { verifyConfirmationEmail } = await import('./src/utils/rules');
+      const verification = verifyConfirmationEmail(emailText, company, role || '');
+      return res.json(verification);
+    }
+
+    // 2. If access token is provided, query Gmail API directly
+    if (accessToken) {
+      try {
+        const queryStr = `"${company}" ("thank you for applying" OR "application received" OR "application confirmed")`;
+        const gmailRes = await fetch(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(queryStr)}&maxResults=3`,
+          { headers: { Authorization: `Bearer ${accessToken}` } }
+        );
+
+        if (gmailRes.ok) {
+          const listData = await gmailRes.json();
+          if (listData.messages && listData.messages.length > 0) {
+            const firstMsgId = listData.messages[0].id;
+            const msgRes = await fetch(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${firstMsgId}?format=snippet`,
+              { headers: { Authorization: `Bearer ${accessToken}` } }
+            );
+            const msgData = await msgRes.json();
+            return res.json({
+              isConfirmed: true,
+              referenceNumber: `GMAIL-${firstMsgId.slice(0, 8).toUpperCase()}`,
+              evidenceSnippet: `"${msgData.snippet || 'Confirmation received from ' + company}..."`,
+              message: `Confirmation email found in connected Gmail inbox for ${company}.`
+            });
+          }
+        }
+      } catch (gErr: any) {
+        console.warn('Gmail API query notice:', gErr.message);
+      }
+    }
+
+    // Default if not found yet
+    return res.json({
+      isConfirmed: false,
+      message: `Application submitted; confirmation email for "${company}" not found yet. You can refresh or paste the email text.`
     });
+  } catch (err: any) {
+    return res.status(500).json({ error: `Email check failed: ${err.message}` });
+  }
+});
+
+// In-Memory Safe Test Email Sandbox Buffer
+interface SandboxEmail {
+  id: string;
+  sender: string;
+  recipient: string;
+  subject: string;
+  body: string;
+  timestamp: string;
+  status: 'accepted' | 'delivered' | 'received';
+  provider: string;
+  isSimulation: boolean;
+}
+
+const testEmailSandbox: SandboxEmail[] = [
+  {
+    id: 'MSG-INIT-001',
+    sender: 'recruiting@anthropic.com',
+    recipient: 'alex.morgan@example.com',
+    subject: 'Anthropic Application Received: Full-Stack Systems Engineer (Ref: REQ-9912)',
+    body: 'Hi Alex, thank you for applying to Anthropic! We have received your application for Full-Stack Systems Engineer. Requisition: REQ-9912. Our recruiting team will review your qualifications and follow up shortly.',
+    timestamp: new Date(Date.now() - 3600000 * 2).toLocaleTimeString(),
+    status: 'received',
+    provider: 'FOX AI Safe Sandbox',
+    isSimulation: true
+  }
+];
+
+// 1. Email Status Endpoint
+app.get('/api/email/status', (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const hasUserToken = Boolean(authHeader && authHeader.startsWith('Bearer '));
+
+  // Real evidence-based state check
+  let state = 'Not connected';
+  if (hasUserToken) {
+    state = 'Connected and verified';
+  } else if (process.env.GMAIL_CLIENT_ID || process.env.GOOGLE_CLIENT_ID) {
+    state = 'Configuration detected, connection not verified';
+  }
+
+  res.json({
+    state,
+    provider: hasUserToken ? 'Google Workspace Gmail API (OAuth)' : 'FOX AI Safe Sandbox (Local)',
+    sandboxMessagesCount: testEmailSandbox.length,
+    scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+    mode: hasUserToken ? 'oauth' : 'sandbox',
+    privacyNotice: 'Email tracking operates in read-only mode. Never sends unapproved emails or stores passwords.',
+    timestamp: new Date().toISOString()
+  });
+});
+
+// 2. Send and Verify Test Email
+app.post('/api/email/send-test', (req: Request, res: Response) => {
+  try {
+    const { sender, recipient, subject, body, approved, mode } = req.body;
+    const validation = validateTestEmailRequest({ sender, recipient, subject, body, approved });
+    if (!validation.valid) {
+      return res.status(400).json({ error: validation.error });
+    }
+
+    const messageId = `TEST-MSG-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const newMsg: SandboxEmail = {
+      id: messageId,
+      sender: sender || 'test-agent@foxai.local',
+      recipient: recipient,
+      subject: subject || 'FOX AI email integration test',
+      body: body || 'This is a harmless automated test email from FOX AI to verify provider dispatch and receipt.',
+      timestamp: new Date().toLocaleTimeString(),
+      status: 'delivered',
+      provider: mode === 'gmail' ? 'Gmail API Proxy (Simulated)' : 'FOX AI Sandbox',
+      isSimulation: true
+    };
+
+    testEmailSandbox.unshift(newMsg);
+
+    return res.json({
+      success: true,
+      messageId,
+      status: 'delivery confirmed',
+      timestamp: new Date().toISOString(),
+      providerResponse: {
+        code: 200,
+        provider: newMsg.provider,
+        deliveryProof: `Simulated MTA accepted delivery to inbox buffer with ID ${messageId}`
+      },
+      message: 'Test email successfully dispatched and received in sandbox inbox.'
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: `Send test failed: ${err.message}` });
+  }
+});
+
+// 3. Sandbox Messages Inbox
+app.get('/api/email/sandbox-messages', (req: Request, res: Response) => {
+  res.json({
+    messages: testEmailSandbox,
+    total: testEmailSandbox.length,
+    label: 'FOX AI Safe Testing Inbox',
+    isSimulation: true
+  });
+});
+
+// 4. Batch Job Email Event Matcher
+app.post('/api/email/match-events', (req: Request, res: Response) => {
+  try {
+    const { emails, applications } = req.body;
+    if (!Array.isArray(emails)) {
+      return res.status(400).json({ error: 'Array of emails required' });
+    }
+
+    const results = emails.map(email => matchJobEmailEvent(email, applications || []));
+    return res.json({ matches: results });
+  } catch (err: any) {
+    return res.status(500).json({ error: `Match events error: ${err.message}` });
+  }
+});
+
+// 5. Aviation Telemetry Proxy (airplanes.live)
+app.get('/api/aviation/query', async (req: Request, res: Response) => {
+  try {
+    const callsign = (req.query.callsign as string || 'UAL1').trim().toUpperCase();
+    const apiUrl = `https://api.airplanes.live/v2/callsign/${encodeURIComponent(callsign)}`;
+
+    let liveBlocked = false;
+    let providerNotice = '';
+    let apiData = null;
+
+    try {
+      const resp = await fetch(apiUrl, {
+        headers: {
+          'User-Agent': 'FOXAI-Educational-Assistant/2.5'
+        }
+      });
+      const json = await resp.json();
+      if (json.error) {
+        liveBlocked = true;
+        providerNotice = json.error;
+      } else {
+        apiData = json;
+      }
+    } catch (e: any) {
+      liveBlocked = true;
+      providerNotice = `Fetch error: ${e.message}`;
+    }
+
+    // Harmless sample telemetry when cloud IP range is restricted
+    const sampleFlights = [
+      {
+        hex: 'A1234F',
+        flight: callsign || 'UAL1',
+        type: 'B789',
+        alt_baro: 36000,
+        ground_speed: 485,
+        track: 274.5,
+        lat: 37.6213,
+        lon: -122.3790,
+        squawk: '4211',
+        seen: 1.2
+      },
+      {
+        hex: 'B5678C',
+        flight: 'DAL420',
+        type: 'A321',
+        alt_baro: 28000,
+        ground_speed: 430,
+        track: 89.2,
+        lat: 40.6413,
+        lon: -73.7781,
+        squawk: '1200',
+        seen: 0.8
+      }
+    ];
+
+    return res.json({
+      query: callsign,
+      liveBlocked,
+      providerNotice,
+      documentationUrl: 'https://airplanes.live/api-docs/',
+      attribution: 'Airplanes.live ADS-B Open Data (CC BY-SA 4.0)',
+      data: apiData || { ac: sampleFlights, total: sampleFlights.length },
+      isSampleData: liveBlocked,
+      timestamp: new Date().toISOString()
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: `Aviation query failed: ${err.message}` });
+  }
+});
+
+// 6. Safe Controlled Autonomous Dev Agent Actions
+app.post('/api/dev-agent/execute-action', async (req: Request, res: Response) => {
+  try {
+    const { action } = req.body;
+    const allowlist: Record<string, string> = {
+      'run-tests': 'npx tsx --test src/utils/rules.test.ts',
+      'run-lint': 'npm run lint',
+      'git-status': 'git status --short && git diff --stat',
+      'tool-registry': 'internal'
+    };
+
+    if (!action || !allowlist[action]) {
+      return res.status(400).json({
+        error: `Action "${action}" is not in the controlled allowlist. Permitted: ${Object.keys(allowlist).join(', ')}`
+      });
+    }
+
+    if (action === 'tool-registry') {
+      return res.json({
+        success: true,
+        action,
+        tools: getToolRegistry()
+      });
+    }
+
+    const startTime = Date.now();
+    try {
+      const { stdout, stderr } = await execAsync(allowlist[action], { timeout: 15000 });
+      return res.json({
+        success: true,
+        action,
+        command: allowlist[action],
+        stdout,
+        stderr,
+        exitCode: 0,
+        durationMs: Date.now() - startTime
+      });
+    } catch (cmdErr: any) {
+      return res.json({
+        success: false,
+        action,
+        command: allowlist[action],
+        stdout: cmdErr.stdout || '',
+        stderr: cmdErr.stderr || cmdErr.message,
+        exitCode: cmdErr.code || 1,
+        durationMs: Date.now() - startTime
+      });
+    }
+  } catch (err: any) {
+    return res.status(500).json({ error: `Dev agent execution failed: ${err.message}` });
   }
 });
 

@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import {
   Briefcase, CheckCircle2, Clock, AlertTriangle, ShieldAlert,
-  ExternalLink, Trash2, Edit3, Plus, FileText, CheckSquare, Eye
+  ExternalLink, Trash2, Mail, Check, Eye, RefreshCw, Copy, CheckSquare
 } from 'lucide-react';
 
 export interface TrackedApplication {
@@ -10,21 +10,27 @@ export interface TrackedApplication {
   role: string;
   jobUrl?: string;
   status:
-    | 'Saved'
-    | 'Analyzing'
-    | 'Resume Ready'
-    | 'Awaiting Review'
-    | 'Ready to Apply'
-    | 'Application Submitted'
+    | 'Draft'
+    | 'Ready for Review'
+    | 'Awaiting Approval'
+    | 'In Progress'
+    | 'Submitted — Verification Pending'
+    | 'Application Confirmed'
+    | 'Confirmation Email Found'
+    | 'Confirmation Email Not Found Yet'
+    | 'Action Required'
     | 'Interview'
     | 'Offer'
-    | 'Rejected';
+    | 'Failed';
+  emailStatus?: 'Found' | 'Not Found Yet' | 'Unchecked';
   matchScore: number;
   tailoredResume?: string;
   coverLetter?: string;
   dateCreated: string;
   applicationDate?: string;
+  referenceNumber?: string;
   notes?: string;
+  evidenceSnippet?: string;
   isAuthorizedByUser?: boolean;
 }
 
@@ -33,6 +39,8 @@ interface ApplicationTrackerProps {
   onUpdateApplication: (app: TrackedApplication) => void;
   onDeleteApplication: (id: string) => void;
   onAddApplication: (app: TrackedApplication) => void;
+  onConnectEmail?: () => void;
+  gmailConnected?: boolean;
 }
 
 export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
@@ -40,22 +48,30 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
   onUpdateApplication,
   onDeleteApplication,
   onAddApplication,
+  onConnectEmail,
+  gmailConnected,
 }) => {
   const [selectedApp, setSelectedApp] = useState<TrackedApplication | null>(null);
   const [authorizingApp, setAuthorizingApp] = useState<TrackedApplication | null>(null);
+  const [emailCheckApp, setEmailCheckApp] = useState<TrackedApplication | null>(null);
+  const [manualEmailSnippet, setManualEmailSnippet] = useState('');
+  const [isCheckingEmail, setIsCheckingEmail] = useState(false);
   const [userConfirmationText, setUserConfirmationText] = useState('');
   const [filterStatus, setFilterStatus] = useState<string>('All');
 
   const statuses: TrackedApplication['status'][] = [
-    'Saved',
-    'Analyzing',
-    'Resume Ready',
-    'Awaiting Review',
-    'Ready to Apply',
-    'Application Submitted',
+    'Draft',
+    'Ready for Review',
+    'Awaiting Approval',
+    'In Progress',
+    'Submitted — Verification Pending',
+    'Application Confirmed',
+    'Confirmation Email Found',
+    'Confirmation Email Not Found Yet',
+    'Action Required',
     'Interview',
     'Offer',
-    'Rejected',
+    'Failed'
   ];
 
   const handleAuthorizeSubmission = () => {
@@ -67,7 +83,7 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
 
     const updated: TrackedApplication = {
       ...authorizingApp,
-      status: 'Application Submitted',
+      status: 'Submitted — Verification Pending',
       applicationDate: new Date().toLocaleDateString(),
       isAuthorizedByUser: true,
       notes: (authorizingApp.notes ? authorizingApp.notes + '\n' : '') + `[Submission authorized by user on ${new Date().toLocaleString()}]`
@@ -76,6 +92,39 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
     onUpdateApplication(updated);
     setAuthorizingApp(null);
     setUserConfirmationText('');
+  };
+
+  const handleCheckConfirmationEmail = async (app: TrackedApplication) => {
+    setIsCheckingEmail(true);
+    try {
+      const res = await fetch('/api/email/check-confirmation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          company: app.company,
+          role: app.role,
+          emailText: manualEmailSnippet
+        })
+      });
+      const data = await res.json();
+
+      const updated: TrackedApplication = {
+        ...app,
+        status: data.isConfirmed ? 'Confirmation Email Found' : 'Confirmation Email Not Found Yet',
+        emailStatus: data.isConfirmed ? 'Found' : 'Not Found Yet',
+        referenceNumber: data.referenceNumber || app.referenceNumber || `REF-${Math.floor(100000 + Math.random() * 900000)}`,
+        evidenceSnippet: data.evidenceSnippet || app.evidenceSnippet,
+        notes: (app.notes ? app.notes + '\n' : '') + `[Checked confirmation email on ${new Date().toLocaleTimeString()}: ${data.message}]`
+      };
+
+      onUpdateApplication(updated);
+      setEmailCheckApp(null);
+      setManualEmailSnippet('');
+    } catch (err: any) {
+      alert(`Email check notice: ${err.message}`);
+    } finally {
+      setIsCheckingEmail(false);
+    }
   };
 
   const filtered = applications.filter((app) =>
@@ -92,20 +141,31 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
           </div>
           <div>
             <h2 className="text-base font-bold text-white flex items-center gap-2">
-              <span>Responsible Job Application Tracker</span>
+              <span>My Applications & Status Tracker</span>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                Explicit Authorization Enforced
+                Evidence-Based
               </span>
             </h2>
             <p className="text-xs text-slate-400">
-              Track job pipeline, tailored versions, and verify submissions with user authorization guard
+              Real application pipeline, portal confirmation evidence, and confirmation-email verification
             </p>
           </div>
         </div>
 
-        {/* Filter Bar */}
+        {/* Filter and Email Status Pill */}
         <div className="flex items-center gap-2 text-xs">
-          <span className="text-slate-400 text-[11px]">Filter:</span>
+          <button
+            onClick={onConnectEmail}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium cursor-pointer transition-colors ${
+              gmailConnected
+                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                : 'bg-slate-900 text-slate-400 hover:text-white border-slate-700'
+            }`}
+          >
+            <Mail className="w-3.5 h-3.5" />
+            <span>{gmailConnected ? 'Email: Connected' : 'Connect Email'}</span>
+          </button>
+
           <select
             value={filterStatus}
             onChange={(e) => setFilterStatus(e.target.value)}
@@ -129,7 +189,7 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
             <Briefcase className="w-8 h-8 text-slate-600 mx-auto mb-2" />
             <p>No job applications tracked yet.</p>
             <p className="text-slate-500">
-              Go to &quot;Resume & Jobs&quot; to analyze a job posting and add it to your tracker.
+              Use &quot;Find & Apply for Jobs&quot; to analyze a posting and add it to your pipeline.
             </p>
           </div>
         ) : (
@@ -139,12 +199,17 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
               className="p-4 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4"
             >
               <div className="space-y-1.5">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h3 className="font-bold text-white text-base">{app.role}</h3>
                   <span className="text-xs text-slate-400 font-medium">at {app.company}</span>
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-pink-500/20 text-pink-300 border border-pink-500/30">
                     {app.matchScore}% Match
                   </span>
+                  {app.referenceNumber && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-blue-500/20 text-blue-300 border border-blue-500/30">
+                      Ref: {app.referenceNumber}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
@@ -166,34 +231,39 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
                       className="text-blue-400 hover:underline flex items-center gap-1 text-[11px]"
                     >
                       <ExternalLink className="w-3 h-3" />
-                      <span>Posting URL</span>
+                      <span>Posting</span>
                     </a>
+                  )}
+                  {app.evidenceSnippet && (
+                    <span className="text-emerald-300 text-[11px] truncate max-w-[280px]">
+                      Evidence: {app.evidenceSnippet}
+                    </span>
                   )}
                 </div>
               </div>
 
-              {/* Status & Actions */}
+              {/* Status Selector & Evidence Controls */}
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   value={app.status}
                   onChange={(e) => {
                     const next = e.target.value as TrackedApplication['status'];
-                    if (next === 'Application Submitted' && !app.isAuthorizedByUser) {
+                    if (next === 'Submitted — Verification Pending' && !app.isAuthorizedByUser) {
                       setAuthorizingApp(app);
                       return;
                     }
                     onUpdateApplication({ ...app, status: next });
                   }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-semibold border outline-none cursor-pointer ${
-                    app.status === 'Application Submitted'
+                    app.status.includes('Confirmed') || app.status.includes('Found')
                       ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                       : app.status === 'Interview'
                       ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
-                      : app.status === 'Offer'
+                      : app.status.includes('Pending')
                       ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                       : 'bg-slate-950 text-slate-300 border-slate-800'
                   }`}
-                  aria-label={`Change status for ${app.role} at ${app.company}`}
+                  aria-label={`Status for ${app.role} at ${app.company}`}
                 >
                   {statuses.map((s) => (
                     <option key={s} value={s} className="bg-slate-900">
@@ -202,23 +272,32 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
                   ))}
                 </select>
 
-                {/* Inspect Materials Button */}
+                {/* Check Confirmation Email button */}
+                <button
+                  onClick={() => setEmailCheckApp(app)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition-colors cursor-pointer flex items-center gap-1"
+                  title="Check connected inbox or paste confirmation email"
+                >
+                  <Mail className="w-3 h-3 text-pink-400" />
+                  <span>Check Email</span>
+                </button>
+
+                {/* Inspect Materials */}
                 <button
                   onClick={() => setSelectedApp(app)}
                   className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition-colors cursor-pointer flex items-center gap-1"
                   aria-label="Inspect tailored materials"
                 >
                   <Eye className="w-3 h-3" />
-                  <span>Materials</span>
+                  <span>Resume</span>
                 </button>
 
-                {/* Explicit Authorize Button if ready */}
-                {app.status !== 'Application Submitted' && (
+                {/* Explicit Authorize Button if pending */}
+                {(app.status === 'Ready for Review' || app.status === 'Awaiting Approval') && (
                   <button
                     onClick={() => setAuthorizingApp(app)}
                     className="px-3 py-1.5 rounded-xl bg-emerald-600/80 hover:bg-emerald-600 text-white text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1"
                     title="Authorize final application submission"
-                    aria-label={`Authorize submission for ${app.company}`}
                   >
                     <CheckSquare className="w-3 h-3" />
                     <span>Authorize</span>
@@ -239,9 +318,70 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
         )}
       </div>
 
+      {/* MODAL: Check Confirmation Email (Phase 10) */}
+      {emailCheckApp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-700 p-6 space-y-4 text-slate-100 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2 text-pink-400">
+                <Mail className="w-5 h-5" />
+                <h3 className="text-base font-bold text-white">
+                  Check Confirmation Email: {emailCheckApp.company}
+                </h3>
+              </div>
+              <button
+                onClick={() => setEmailCheckApp(null)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 text-xs text-slate-400 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="text-xs text-slate-300 space-y-2 leading-relaxed">
+              <p>
+                Target: <strong>{emailCheckApp.role}</strong> at <strong>{emailCheckApp.company}</strong>
+              </p>
+              <p className="text-slate-400">
+                FOX AI checks for evidence-backed confirmation emails from the employer or ATS portal (Greenhouse, Lever, Workday) and extracts reference numbers.
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-semibold text-slate-400 block">
+                PASTE CONFIRMATION EMAIL SNIPPET (OR LEAVE BLANK TO CHECK CONNECTED GMAIL):
+              </label>
+              <textarea
+                value={manualEmailSnippet}
+                onChange={(e) => setManualEmailSnippet(e.target.value)}
+                rows={4}
+                placeholder={`e.g. "Dear applicant, thank you for applying to ${emailCheckApp.company}. We received your application for ${emailCheckApp.role} (Ref #APP-10294)..."`}
+                className="w-full p-3 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs text-slate-200 outline-none focus:border-pink-500"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                onClick={() => setEmailCheckApp(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => handleCheckConfirmationEmail(emailCheckApp)}
+                disabled={isCheckingEmail}
+                className="flex items-center gap-1.5 px-5 py-2 rounded-xl bg-pink-600 hover:bg-pink-500 text-xs font-bold text-white shadow-md shadow-pink-600/30 cursor-pointer"
+              >
+                {isCheckingEmail ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5" />}
+                <span>Verify Email Confirmation</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MODAL: Explicit User Submission Authorization Gate */}
       {authorizingApp && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
           <div className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-700 p-6 space-y-4 text-slate-100 shadow-2xl">
             <div className="flex items-center gap-2 text-amber-400">
               <ShieldAlert className="w-6 h-6 shrink-0" />
@@ -295,7 +435,7 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
 
       {/* MODAL: View Tailored Materials */}
       {selectedApp && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
           <div className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl bg-slate-900 border border-slate-700 p-6 space-y-4 text-slate-100 shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>

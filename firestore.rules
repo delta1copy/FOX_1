@@ -76,7 +76,7 @@ service cloud.firestore {
 
     // Connection testing
     match /test/{testId} {
-      allow read: if true;
+      allow read: if isSignedIn();
     }
   }
 }
