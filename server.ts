@@ -18,8 +18,18 @@ import {
   getToolRegistry,
   parseJobPostingHtml,
   safeFetchWithSsrfGuard,
-  SlidingWindowRateLimiter
+  SlidingWindowRateLimiter,
+  validateTokenClaimsPayload,
+  parseJwtClaims,
+  validateFirebaseJwtClaims,
+  isSecureLocalDevRequest,
+  checkStagingApiAccess,
+  isAuthorizedStagingEmail,
+  resolveAccessMode,
+  VerifiedUserIdentity,
+  DEFAULT_STAGING_OWNER_EMAIL
 } from './src/utils/rules';
+
 import { LocalAiEngine } from './src/localAiEngine';
 
 const execAsync = promisify(exec);
@@ -28,6 +38,10 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const firebaseConfig = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8')
+);
 
 const app = express();
 const server = createServer(app);
@@ -82,6 +96,142 @@ const ai = new GoogleGenAI({
 });
 
 const localEngine = LocalAiEngine.getInstance();
+
+// Parse staging authorized emails from environment
+function getStagingAllowlist(): string[] {
+  const envVal = process.env.STAGING_AUTHORIZED_EMAILS || '';
+  return envVal
+    .split(',')
+    .map(e => e.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+// Server-side token verification cache (60-second TTL to avoid preserving revoked permissions)
+const verifiedTokenCache = new Map<string, { identity: VerifiedUserIdentity; exp: number }>();
+
+async function verifyRequestIdentity(authHeader?: string): Promise<VerifiedUserIdentity | null> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  const nowMs = Date.now();
+  const cached = verifiedTokenCache.get(token);
+  if (cached && cached.exp > nowMs) {
+    return cached.identity;
+  }
+
+  try {
+    const ownerEmail = process.env.OWNER_EMAIL || DEFAULT_STAGING_OWNER_EMAIL;
+    const allowlist = getStagingAllowlist();
+
+    // 1. Structural claims verification (format, iss, aud, sub, exp)
+    const jwtParsed = parseJwtClaims(token);
+    if (!jwtParsed) return null;
+
+    const claimsCheck = validateFirebaseJwtClaims(
+      jwtParsed.payload,
+      firebaseConfig.projectId,
+      Math.floor(nowMs / 1000),
+      ownerEmail,
+      allowlist
+    );
+
+    if (!claimsCheck.valid) {
+      return null;
+    }
+
+    // 2. Authoritative Google Identity Toolkit REST API verification
+    // POST https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=<API_KEY>
+    const idToolkitUrl = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+    const idRes = await fetch(idToolkitUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: token })
+    });
+
+    if (!idRes.ok) {
+      return null;
+    }
+
+    const idData = await idRes.json();
+    const userRecord = idData.users?.[0];
+    if (!userRecord || userRecord.disabled === true) {
+      return null;
+    }
+
+    // Construct verified user identity
+    const email = (userRecord.email || jwtParsed.payload.email || '').trim().toLowerCase();
+    const isOwner = Boolean(email && email === ownerEmail.trim().toLowerCase());
+    const isStagingAuthorized = isOwner || isAuthorizedStagingEmail(email, allowlist, ownerEmail);
+
+    const identity: VerifiedUserIdentity = {
+      uid: userRecord.localId || jwtParsed.payload.sub,
+      email,
+      emailVerified: Boolean(userRecord.emailVerified ?? jwtParsed.payload.email_verified),
+      name: userRecord.displayName || jwtParsed.payload.name,
+      isOwner,
+      isStagingAuthorized
+    };
+
+    // Cache verified identity for 60 seconds (shortened TTL prevents privilege retention on revocation)
+    verifiedTokenCache.set(token, { identity, exp: nowMs + 60 * 1000 });
+    return identity;
+  } catch (err: any) {
+    console.warn('Server-side authoritative token verification notice:', err.message);
+    return null;
+  }
+}
+
+// Helper to resolve access mode from environment with fail-closed security
+function getCurrentAccessMode() {
+  return resolveAccessMode({
+    nodeEnv: process.env.NODE_ENV,
+    rawAccessMode: process.env.FOX_AI_ACCESS_MODE,
+    explicitPublicProductionAuthorized: process.env.FOX_AI_PUBLIC_PRODUCTION_AUTHORIZED === 'true'
+  });
+}
+
+// Staging Access Gate Middleware
+// Enforces private staging access (fail-closed to staging in production when mode is missing/invalid)
+app.use('/api', async (req: Request, res: Response, next: () => void) => {
+  const currentAccess = getCurrentAccessMode();
+  if (!currentAccess.isStagingRestricted) return next();
+
+  // Public endpoints in staging (health check & auth status for bootstrapping)
+  const isPublicRoute = req.path === '/health' || req.path === '/auth/status';
+  if (isPublicRoute) return next();
+
+  const identity = await verifyRequestIdentity(req.headers.authorization);
+  const accessCheck = checkStagingApiAccess({
+    isStaging: true,
+    isPublicRoute: false,
+    identity
+  });
+
+  if (!accessCheck.allowed) {
+    return res.status(accessCheck.status || 401).json({
+      error: accessCheck.error || 'Access restricted.'
+    });
+  }
+
+  // Attach verified identity to request for downstream handlers
+  (req as any).user = identity;
+  next();
+});
+
+// Authentication & Staging Authorization Status Endpoint (Sanitized - no secret or email leaks)
+app.get('/api/auth/status', async (req: Request, res: Response) => {
+  const identity = await verifyRequestIdentity(req.headers.authorization);
+  const currentAccess = getCurrentAccessMode();
+  res.json({
+    authenticated: Boolean(identity),
+    user: identity || null,
+    stagingRestricted: currentAccess.isStagingRestricted,
+    accessMode: currentAccess.mode,
+    isStagingAuthorized: Boolean(identity?.isStagingAuthorized),
+    isOwner: Boolean(identity?.isOwner)
+  });
+});
 
 // Health check endpoint
 app.get('/api/health', (req: Request, res: Response) => {
@@ -567,6 +717,35 @@ app.get('/api/aviation/query', async (req: Request, res: Response) => {
 // 6. Safe Controlled Autonomous Dev Agent Actions
 app.post('/api/dev-agent/execute-action', createRateLimitMiddleware(sensitiveActionLimiter, 30), async (req: Request, res: Response) => {
   try {
+    const currentAccess = getCurrentAccessMode();
+    const isProdOrStaging = currentAccess.isStagingRestricted || process.env.NODE_ENV === 'production';
+
+    if (isProdOrStaging) {
+      // In production or staging, executing dev agent actions strictly requires verified owner identity
+      const identity = await verifyRequestIdentity(req.headers.authorization);
+      if (!identity) {
+        return res.status(401).json({
+          error: 'Authentication required: Developer action requires authorized owner authentication.'
+        });
+      }
+      if (!identity.isOwner) {
+        return res.status(403).json({
+          error: `Forbidden: Developer action requires verified owner credentials (${process.env.OWNER_EMAIL || DEFAULT_STAGING_OWNER_EMAIL}).`
+        });
+      }
+    } else {
+      // In local development, check raw socket remote address (NEVER trust X-Forwarded-For)
+      const isLocalSocket = isSecureLocalDevRequest({
+        isProductionOrStaging: false,
+        socketRemoteAddress: req.socket.remoteAddress
+      });
+      if (!isLocalSocket) {
+        return res.status(401).json({
+          error: 'Unauthorized: Local dev action requires a loopback socket connection.'
+        });
+      }
+    }
+
     const { action } = req.body;
     const allowlist: Record<string, string> = {
       'run-tests': 'npx tsx --test src/utils/rules.test.ts',

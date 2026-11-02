@@ -4,6 +4,7 @@ import {
   ShieldCheck, GitBranch, Layers, Clock, AlertTriangle, FileCode,
   Check, ArrowRight, RotateCcw, Activity, Bug
 } from 'lucide-react';
+import { apiFetch } from '../utils/api';
 
 export const DevAgentStudio: React.FC = () => {
   const [activeStage, setActiveStage] = useState<number>(7);
@@ -44,7 +45,7 @@ export const DevAgentStudio: React.FC = () => {
   const handleExecute = async (action: string) => {
     setIsRunningAction(true);
     try {
-      const res = await fetch('/api/dev-agent/execute-action', {
+      const res = await apiFetch('/api/dev-agent/execute-action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action })

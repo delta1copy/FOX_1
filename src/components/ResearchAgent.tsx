@@ -3,6 +3,7 @@ import {
   Compass, Search, CheckCircle2, RefreshCw, ExternalLink,
   ShieldCheck, XCircle, FileText, Sparkles, BookOpen
 } from 'lucide-react';
+import { apiFetch } from '../utils/api';
 
 interface ResearchAgentProps {
   onMochiCommand?: (cmd: string) => void;
@@ -36,7 +37,7 @@ export const ResearchAgent: React.FC<ResearchAgentProps> = () => {
       // Step 1 -> Step 2
       setTimeout(() => setCurrentStep(2), 1200);
 
-      const res = await fetch('/api/gemini/generate', {
+      const res = await apiFetch('/api/gemini/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -11,6 +11,7 @@ import {
   validateTestEmailRequest
 } from '../utils/rules';
 import { TrackedApplication } from './ApplicationTracker';
+import { apiFetch } from '../utils/api';
 
 interface EmailVerificationCenterProps {
   applications: TrackedApplication[];
@@ -64,7 +65,7 @@ Our recruiting team will review your qualifications and reach out if there is a 
   const fetchStatus = async () => {
     setIsCheckingStatus(true);
     try {
-      const res = await fetch('/api/email/status');
+      const res = await apiFetch('/api/email/status');
       if (res.ok) {
         const data = await res.json();
         setConnectionState(data.state || 'Not connected');
@@ -80,7 +81,7 @@ Our recruiting team will review your qualifications and reach out if there is a 
   const fetchSandboxMessages = async () => {
     setIsRefreshingInbox(true);
     try {
-      const res = await fetch('/api/email/sandbox-messages');
+      const res = await apiFetch('/api/email/sandbox-messages');
       if (res.ok) {
         const data = await res.json();
         setSandboxMessages(data.messages || []);
@@ -113,7 +114,7 @@ Our recruiting team will review your qualifications and reach out if there is a 
     setConnectionState('Test email sent');
 
     try {
-      const res = await fetch('/api/email/send-test', {
+      const res = await apiFetch('/api/email/send-test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

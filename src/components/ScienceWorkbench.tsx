@@ -4,6 +4,7 @@ import {
   ShieldCheck, RefreshCw, CheckCircle2, AlertTriangle, Layers
 } from 'lucide-react';
 import { validateScienceIdentifier } from '../utils/rules';
+import { apiFetch } from '../utils/api';
 
 interface ScienceWorkbenchProps {
   initialExample?: string;
@@ -43,7 +44,7 @@ export const ScienceWorkbench: React.FC<ScienceWorkbenchProps> = ({
     else if (targetTab === 'trials') apiType = 'clinicaltrials';
 
     try {
-      const res = await fetch(`/api/science/query?type=${apiType}&query=${encodeURIComponent(targetQuery.trim())}`);
+      const res = await apiFetch(`/api/science/query?type=${apiType}&query=${encodeURIComponent(targetQuery.trim())}`);
       const result = await res.json();
       if (!res.ok || result.error) {
         throw new Error(result.error || 'Failed to retrieve authoritative record.');

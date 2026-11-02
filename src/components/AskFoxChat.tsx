@@ -3,6 +3,7 @@ import {
   Send, Mic, MicOff, Volume2, Square, Sparkles, Brain, Search, MapPin,
   RefreshCw, Trash2, Download, Bot, User as UserIcon, AlertCircle, ExternalLink
 } from 'lucide-react';
+import { apiFetch } from '../utils/api';
 
 export interface ChatMessage {
   id: string;
@@ -112,7 +113,7 @@ export const AskFoxChat: React.FC<AskFoxChatProps> = ({ onMochiCommand }) => {
 
     try {
       // Call server Gemini 3.8 Flash TTS endpoint
-      const res = await fetch('/api/gemini/tts', {
+      const res = await apiFetch('/api/gemini/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, voice: selectedVoice })
@@ -183,7 +184,7 @@ export const AskFoxChat: React.FC<AskFoxChatProps> = ({ onMochiCommand }) => {
     setLoading(true);
 
     try {
-      const response = await fetch('/api/gemini/generate', {
+      const response = await apiFetch('/api/gemini/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

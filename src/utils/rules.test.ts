@@ -32,7 +32,17 @@ import {
   parseIpv4,
   parseIpv6,
   validateHostnameDns,
-  SlidingWindowRateLimiter
+  SlidingWindowRateLimiter,
+  isAuthorizedStagingEmail,
+  validateTokenClaimsPayload,
+  parseJwtClaims,
+  validateFirebaseJwtClaims,
+  isSecureLocalDevRequest,
+  checkStagingApiAccess,
+  checkDevAgentExecutionAccess,
+  sanitizeAuthStatusResponse,
+  resolveAccessMode,
+  DEFAULT_STAGING_OWNER_EMAIL
 } from './rules';
 
 test('SSRF Guard: blocks localhost and loopback addresses', () => {
@@ -1489,6 +1499,506 @@ test('Rate Limiter: SlidingWindowRateLimiter enforces request limits and window 
   assert.equal(rReset.allowed, true);
   assert.equal(rReset.remaining, 2);
 });
+
+test('Staging Authorization: validates owner, authorized test accounts, and token claims structure', () => {
+  // Owner is always authorized
+  assert.equal(isAuthorizedStagingEmail('charanvarma008@gmail.com'), true);
+  assert.equal(isAuthorizedStagingEmail('CHARANVARMA008@GMAIL.COM '), true);
+
+  // Unlisted emails are rejected
+  assert.equal(isAuthorizedStagingEmail('attacker@evil.com'), false);
+  assert.equal(isAuthorizedStagingEmail('random.user@example.com'), false);
+  assert.equal(isAuthorizedStagingEmail(''), false);
+  assert.equal(isAuthorizedStagingEmail(null as any), false);
+  assert.equal(isAuthorizedStagingEmail(undefined as any), false);
+
+  // Custom staging allowlist
+  const allowlist = ['qa-lead@foxai.dev', 'staging-tester@foxai.dev'];
+  assert.equal(isAuthorizedStagingEmail('qa-lead@foxai.dev', allowlist), true);
+  assert.equal(isAuthorizedStagingEmail('unknown@foxai.dev', allowlist), false);
+
+  // Token claims validation
+  const validOwnerClaims = {
+    sub: 'google-uid-12345',
+    email: 'charanvarma008@gmail.com',
+    email_verified: true,
+    name: 'Charan Varma'
+  };
+  const verifiedOwner = validateTokenClaimsPayload(validOwnerClaims);
+  assert.notEqual(verifiedOwner, null);
+  assert.equal(verifiedOwner?.uid, 'google-uid-12345');
+  assert.equal(verifiedOwner?.email, 'charanvarma008@gmail.com');
+  assert.equal(verifiedOwner?.isOwner, true);
+  assert.equal(verifiedOwner?.isStagingAuthorized, true);
+
+  // Non-owner valid token
+  const validUserClaims = {
+    sub: 'google-uid-67890',
+    email: 'guest.tester@gmail.com',
+    email_verified: true,
+    name: 'Guest Tester'
+  };
+  const verifiedUser = validateTokenClaimsPayload(validUserClaims);
+  assert.notEqual(verifiedUser, null);
+  assert.equal(verifiedUser?.isOwner, false);
+  assert.equal(verifiedUser?.isStagingAuthorized, false);
+
+  // Malformed claims
+  assert.equal(validateTokenClaimsPayload(null), null);
+  assert.equal(validateTokenClaimsPayload({}), null);
+  assert.equal(validateTokenClaimsPayload({ email: 'no-sub@example.com' }), null);
+});
+
+// Helper to construct base64url test JWT tokens
+function createTestJwt(header: object, payload: object, signature: string = 'mock-signature'): string {
+  const encHeader = Buffer.from(JSON.stringify(header)).toString('base64url');
+  const encPayload = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return `${encHeader}.${encPayload}.${signature}`;
+}
+
+test('Auth Repair 1: parseJwtClaims decodes valid 3-part base64url JWT tokens', () => {
+  const header = { alg: 'RS256', kid: 'key-123', typ: 'JWT' };
+  const payload = { sub: 'uid-456', email: 'tester@example.com', aud: 'resolute-tooling-lnm9t' };
+  const token = createTestJwt(header, payload);
+
+  const parsed = parseJwtClaims(token);
+  assert.notEqual(parsed, null);
+  assert.equal(parsed?.header.kid, 'key-123');
+  assert.equal(parsed?.payload.sub, 'uid-456');
+  assert.equal(parsed?.payload.email, 'tester@example.com');
+});
+
+test('Auth Repair 2: parseJwtClaims rejects malformed, truncated, and non-JSON tokens', () => {
+  assert.equal(parseJwtClaims(''), null);
+  assert.equal(parseJwtClaims('single-segment-token'), null);
+  assert.equal(parseJwtClaims('two.segments'), null);
+  assert.equal(parseJwtClaims('four.segments.are.invalid'), null);
+  assert.equal(parseJwtClaims('not_base64!.not_base64!.sig'), null);
+  assert.equal(parseJwtClaims(null as any), null);
+});
+
+test('Auth Repair 3: validateFirebaseJwtClaims authorizes valid token with matching audience and issuer', () => {
+  const projectId = 'resolute-tooling-lnm9t';
+  const now = 1700000000;
+  const claims = {
+    iss: `https://securetoken.google.com/${projectId}`,
+    aud: projectId,
+    sub: 'user-valid-1',
+    email: 'charanvarma008@gmail.com',
+    email_verified: true,
+    exp: now + 3600,
+    iat: now - 60
+  };
+
+  const res = validateFirebaseJwtClaims(claims, projectId, now);
+  assert.equal(res.valid, true);
+  assert.equal(res.identity?.uid, 'user-valid-1');
+  assert.equal(res.identity?.isOwner, true);
+});
+
+test('Auth Repair 4: validateFirebaseJwtClaims identifies owner account with isOwner=true and isStagingAuthorized=true', () => {
+  const projectId = 'resolute-tooling-lnm9t';
+  const now = 1700000000;
+  const claims = {
+    iss: `https://securetoken.google.com/${projectId}`,
+    aud: projectId,
+    sub: 'owner-uid',
+    email: 'charanvarma008@gmail.com',
+    email_verified: true,
+    exp: now + 3600,
+    iat: now
+  };
+
+  const res = validateFirebaseJwtClaims(claims, projectId, now);
+  assert.equal(res.valid, true);
+  assert.equal(res.identity?.isOwner, true);
+  assert.equal(res.identity?.isStagingAuthorized, true);
+});
+
+test('Auth Repair 5: validateFirebaseJwtClaims authorizes allowlisted staging tester with isStagingAuthorized=true', () => {
+  const projectId = 'resolute-tooling-lnm9t';
+  const now = 1700000000;
+  const allowlist = ['qa-tester@foxai.dev', 'security-auditor@foxai.dev'];
+  const claims = {
+    iss: `https://securetoken.google.com/${projectId}`,
+    aud: projectId,
+    sub: 'tester-uid',
+    email: 'qa-tester@foxai.dev',
+    email_verified: true,
+    exp: now + 3600,
+    iat: now
+  };
+
+  const res = validateFirebaseJwtClaims(claims, projectId, now, DEFAULT_STAGING_OWNER_EMAIL, allowlist);
+  assert.equal(res.valid, true);
+  assert.equal(res.identity?.isOwner, false);
+  assert.equal(res.identity?.isStagingAuthorized, true);
+});
+
+test('Auth Repair 6: validateFirebaseJwtClaims marks unlisted email account as isStagingAuthorized=false', () => {
+  const projectId = 'resolute-tooling-lnm9t';
+  const now = 1700000000;
+  const allowlist = ['qa-tester@foxai.dev'];
+  const claims = {
+    iss: `https://securetoken.google.com/${projectId}`,
+    aud: projectId,
+    sub: 'stranger-uid',
+    email: 'stranger@external.com',
+    email_verified: true,
+    exp: now + 3600,
+    iat: now
+  };
+
+  const res = validateFirebaseJwtClaims(claims, projectId, now, DEFAULT_STAGING_OWNER_EMAIL, allowlist);
+  assert.equal(res.valid, true);
+  assert.equal(res.identity?.isOwner, false);
+  assert.equal(res.identity?.isStagingAuthorized, false);
+});
+
+test('Auth Repair 7: validateFirebaseJwtClaims rejects expired tokens', () => {
+  const projectId = 'resolute-tooling-lnm9t';
+  const now = 1700000000;
+  const claims = {
+    iss: `https://securetoken.google.com/${projectId}`,
+    aud: projectId,
+    sub: 'user-expired',
+    email: 'charanvarma008@gmail.com',
+    email_verified: true,
+    exp: now - 100, // Expired in the past
+    iat: now - 3700
+  };
+
+  const res = validateFirebaseJwtClaims(claims, projectId, now);
+  assert.equal(res.valid, false);
+  assert.ok(res.error?.includes('expired'));
+});
+
+test('Auth Repair 8: validateFirebaseJwtClaims rejects mismatched project audience', () => {
+  const expectedProjectId = 'resolute-tooling-lnm9t';
+  const now = 1700000000;
+  const claims = {
+    iss: `https://securetoken.google.com/malicious-foreign-project`,
+    aud: 'malicious-foreign-project',
+    sub: 'attacker-sub',
+    email: 'attacker@evil.com',
+    exp: now + 3600,
+    iat: now
+  };
+
+  const res = validateFirebaseJwtClaims(claims, expectedProjectId, now);
+  assert.equal(res.valid, false);
+  assert.ok(res.error?.includes('audience'));
+});
+
+test('Auth Repair 9: validateFirebaseJwtClaims rejects invalid token issuer (e.g. accounts.google.com or arbitrary URL)', () => {
+  const projectId = 'resolute-tooling-lnm9t';
+  const now = 1700000000;
+  const claims = {
+    iss: 'https://accounts.google.com', // Wrong issuer for Firebase Auth ID token
+    aud: projectId,
+    sub: 'user-1',
+    email: 'charanvarma008@gmail.com',
+    exp: now + 3600,
+    iat: now
+  };
+
+  const res = validateFirebaseJwtClaims(claims, projectId, now);
+  assert.equal(res.valid, false);
+  assert.ok(res.error?.includes('issuer'));
+});
+
+test('Auth Repair 10: validateFirebaseJwtClaims rejects tokens with missing or empty sub', () => {
+  const projectId = 'resolute-tooling-lnm9t';
+  const now = 1700000000;
+  const claims = {
+    iss: `https://securetoken.google.com/${projectId}`,
+    aud: projectId,
+    sub: '',
+    email: 'charanvarma008@gmail.com',
+    exp: now + 3600,
+    iat: now
+  };
+
+  const res = validateFirebaseJwtClaims(claims, projectId, now);
+  assert.equal(res.valid, false);
+  assert.ok(res.error?.includes('subject'));
+});
+
+test('Auth Repair 11: isSecureLocalDevRequest ignores spoofed X-Forwarded-For headers and inspects only socket address', () => {
+  // In development, an external attacker spoofing X-Forwarded-For: 127.0.0.1 or ::1
+  // will have an actual socket address of e.g. 198.51.100.5
+  const isDev = false; // not production or staging
+
+  // External socket with spoofed loopback header
+  assert.equal(
+    isSecureLocalDevRequest({ isProductionOrStaging: isDev, socketRemoteAddress: '198.51.100.5' }),
+    false,
+    'External socket must be rejected regardless of any forwarded headers'
+  );
+
+  assert.equal(
+    isSecureLocalDevRequest({ isProductionOrStaging: isDev, socketRemoteAddress: '10.0.0.2' }),
+    false,
+    'Private subnet socket must be rejected'
+  );
+
+  assert.equal(
+    isSecureLocalDevRequest({ isProductionOrStaging: isDev, socketRemoteAddress: undefined }),
+    false,
+    'Undefined socket must be rejected'
+  );
+});
+
+test('Auth Repair 12: isSecureLocalDevRequest denies ALL loopback bypasses in production or staging mode', () => {
+  // CRITICAL ZERO-TRUST RULE:
+  // When isProductionOrStaging is true, even legitimate loopback sockets MUST NOT bypass auth
+  assert.equal(
+    isSecureLocalDevRequest({ isProductionOrStaging: true, socketRemoteAddress: '127.0.0.1' }),
+    false,
+    'Loopback IPv4 must not bypass in production/staging'
+  );
+
+  assert.equal(
+    isSecureLocalDevRequest({ isProductionOrStaging: true, socketRemoteAddress: '::1' }),
+    false,
+    'Loopback IPv6 must not bypass in production/staging'
+  );
+
+  assert.equal(
+    isSecureLocalDevRequest({ isProductionOrStaging: true, socketRemoteAddress: '::ffff:127.0.0.1' }),
+    false,
+    'IPv4-mapped loopback must not bypass in production/staging'
+  );
+});
+
+test('Auth Repair 13: isSecureLocalDevRequest permits raw loopback socket ONLY in local development mode', () => {
+  const isDev = false; // isProductionOrStaging = false
+
+  assert.equal(
+    isSecureLocalDevRequest({ isProductionOrStaging: isDev, socketRemoteAddress: '127.0.0.1' }),
+    true,
+    'IPv4 127.0.0.1 allowed in local dev'
+  );
+
+  assert.equal(
+    isSecureLocalDevRequest({ isProductionOrStaging: isDev, socketRemoteAddress: '::1' }),
+    true,
+    'IPv6 ::1 allowed in local dev'
+  );
+
+  assert.equal(
+    isSecureLocalDevRequest({ isProductionOrStaging: isDev, socketRemoteAddress: '::ffff:127.0.0.1' }),
+    true,
+    'IPv4-mapped ::ffff:127.0.0.1 allowed in local dev'
+  );
+});
+
+test('Auth Repair 14: checkStagingApiAccess strictly gates protected routes in staging mode', () => {
+  const ownerIdentity = {
+    uid: 'owner-1',
+    email: 'charanvarma008@gmail.com',
+    emailVerified: true,
+    isOwner: true,
+    isStagingAuthorized: true
+  };
+
+  const testerIdentity = {
+    uid: 'tester-1',
+    email: 'qa@foxai.dev',
+    emailVerified: true,
+    isOwner: false,
+    isStagingAuthorized: true
+  };
+
+  const unauthorizedIdentity = {
+    uid: 'unauth-1',
+    email: 'stranger@evil.com',
+    emailVerified: true,
+    isOwner: false,
+    isStagingAuthorized: false
+  };
+
+  // 1. Non-staging mode allows all requests
+  assert.equal(
+    checkStagingApiAccess({ isStaging: false, isPublicRoute: false, identity: null }).allowed,
+    true
+  );
+
+  // 2. Staging mode allows public routes (health, auth status) even unauthenticated
+  assert.equal(
+    checkStagingApiAccess({ isStaging: true, isPublicRoute: true, identity: null }).allowed,
+    true
+  );
+
+  // 3. Staging mode rejects unauthenticated requests on protected routes with HTTP 401
+  const unauthCheck = checkStagingApiAccess({ isStaging: true, isPublicRoute: false, identity: null });
+  assert.equal(unauthCheck.allowed, false);
+  assert.equal(unauthCheck.status, 401);
+  assert.ok(unauthCheck.error?.includes('Authentication is required'));
+
+  // 4. Staging mode rejects authenticated but unauthorized accounts with HTTP 403
+  const forbiddenCheck = checkStagingApiAccess({ isStaging: true, isPublicRoute: false, identity: unauthorizedIdentity });
+  assert.equal(forbiddenCheck.allowed, false);
+  assert.equal(forbiddenCheck.status, 403);
+  assert.ok(forbiddenCheck.error?.includes('not authorized'));
+
+  // 5. Staging mode permits authorized tester
+  const testerCheck = checkStagingApiAccess({ isStaging: true, isPublicRoute: false, identity: testerIdentity });
+  assert.equal(testerCheck.allowed, true);
+
+  // 6. Staging mode permits owner
+  const ownerCheck = checkStagingApiAccess({ isStaging: true, isPublicRoute: false, identity: ownerIdentity });
+  assert.equal(ownerCheck.allowed, true);
+});
+
+test('Dev Agent Access: denies unauthorized accounts and testers in staging, allows only verified owner', () => {
+  const ownerIdentity = {
+    uid: 'owner-uid',
+    email: 'charanvarma008@gmail.com',
+    emailVerified: true,
+    isOwner: true,
+    isStagingAuthorized: true
+  };
+
+  const testerIdentity = {
+    uid: 'tester-uid',
+    email: 'qa@foxai.dev',
+    emailVerified: true,
+    isOwner: false,
+    isStagingAuthorized: true
+  };
+
+  const unauthIdentity = {
+    uid: 'unauth-uid',
+    email: 'stranger@evil.com',
+    emailVerified: true,
+    isOwner: false,
+    isStagingAuthorized: false
+  };
+
+  // 1. In staging, unauthenticated request is rejected with 401
+  const r1 = checkDevAgentExecutionAccess({ isProductionOrStaging: true, identity: null });
+  assert.equal(r1.allowed, false);
+  assert.equal(r1.status, 401);
+  assert.ok(r1.error?.includes('Authentication required'));
+
+  // 2. In staging, authorized tester (non-owner) is rejected with 403 Forbidden
+  const r2 = checkDevAgentExecutionAccess({ isProductionOrStaging: true, identity: testerIdentity });
+  assert.equal(r2.allowed, false);
+  assert.equal(r2.status, 403);
+  assert.ok(r2.error?.includes('Forbidden'));
+
+  // 3. In staging, unauthorized user is rejected with 403
+  const r3 = checkDevAgentExecutionAccess({ isProductionOrStaging: true, identity: unauthIdentity });
+  assert.equal(r3.allowed, false);
+  assert.equal(r3.status, 403);
+
+  // 4. In staging, verified owner is permitted
+  const r4 = checkDevAgentExecutionAccess({ isProductionOrStaging: true, identity: ownerIdentity });
+  assert.equal(r4.allowed, true);
+
+  // 5. In local development, loopback socket is permitted
+  const r5 = checkDevAgentExecutionAccess({ isProductionOrStaging: false, identity: null, socketRemoteAddress: '127.0.0.1' });
+  assert.equal(r5.allowed, true);
+
+  // 6. In local development, non-loopback socket is rejected with 401
+  const r6 = checkDevAgentExecutionAccess({ isProductionOrStaging: false, identity: null, socketRemoteAddress: '192.168.1.5' });
+  assert.equal(r6.allowed, false);
+  assert.equal(r6.status, 401);
+});
+
+test('Auth Status Sanitization: never leaks owner email, tester allowlist, or secrets', () => {
+  const sanitizedStaging = sanitizeAuthStatusResponse({
+    identity: null,
+    isStagingMode: true,
+    isProduction: false
+  });
+
+  // Verify accessMode
+  assert.equal(sanitizedStaging.accessMode, 'staging');
+  assert.equal(sanitizedStaging.stagingRestricted, true);
+  assert.equal(sanitizedStaging.authenticated, false);
+  assert.equal(sanitizedStaging.user, null);
+
+  // Critical leak checks: properties MUST NOT exist on the response object
+  assert.equal((sanitizedStaging as any).ownerEmail, undefined, 'ownerEmail must not be leaked');
+  assert.equal((sanitizedStaging as any).stagingAllowlist, undefined, 'allowlist must not be leaked');
+  assert.equal((sanitizedStaging as any).apiKey, undefined, 'apiKey must not be leaked');
+  assert.equal((sanitizedStaging as any).token, undefined, 'token must not be leaked');
+});
+
+test('Access Mode Resolver: defaults to staging in production when FOX_AI_ACCESS_MODE is missing', () => {
+  // Scenario: AI Studio automatically sets NODE_ENV=production but FOX_AI_ACCESS_MODE is undefined
+  const res = resolveAccessMode({
+    nodeEnv: 'production',
+    rawAccessMode: undefined
+  });
+
+  assert.equal(res.mode, 'staging');
+  assert.equal(res.isStagingRestricted, true);
+  assert.equal(res.isGuestAllowed, false);
+  assert.ok(res.reason.includes('defaulted to secure staging gate'));
+});
+
+test('Access Mode Resolver: fails closed to staging in production for empty, whitespace, or invalid modes', () => {
+  // Empty or whitespace
+  const emptyRes = resolveAccessMode({ nodeEnv: 'production', rawAccessMode: '' });
+  assert.equal(emptyRes.mode, 'staging');
+  assert.equal(emptyRes.isStagingRestricted, true);
+  assert.equal(emptyRes.isGuestAllowed, false);
+
+  // Attack/bypass attempts: 'development', 'guest', 'bypass', 'unknown'
+  const devRes = resolveAccessMode({ nodeEnv: 'production', rawAccessMode: 'development' });
+  assert.equal(devRes.mode, 'staging');
+  assert.equal(devRes.isStagingRestricted, true);
+  assert.equal(devRes.isGuestAllowed, false);
+
+  const bypassRes = resolveAccessMode({ nodeEnv: 'production', rawAccessMode: 'bypass_security' });
+  assert.equal(bypassRes.mode, 'staging');
+  assert.equal(bypassRes.isStagingRestricted, true);
+  assert.equal(bypassRes.isGuestAllowed, false);
+});
+
+test('Access Mode Resolver: denies public production guest mode without explicit dual authorization', () => {
+  // rawAccessMode is public_production but explicit authorization flag is false/omitted
+  const unauthPublic = resolveAccessMode({
+    nodeEnv: 'production',
+    rawAccessMode: 'public_production',
+    explicitPublicProductionAuthorized: false
+  });
+
+  assert.equal(unauthPublic.mode, 'staging');
+  assert.equal(unauthPublic.isStagingRestricted, true);
+  assert.equal(unauthPublic.isGuestAllowed, false);
+
+  // When explicit authorization is true, public production mode is granted
+  const authPublic = resolveAccessMode({
+    nodeEnv: 'production',
+    rawAccessMode: 'public_production',
+    explicitPublicProductionAuthorized: true
+  });
+
+  assert.equal(authPublic.mode, 'production_public');
+  assert.equal(authPublic.isStagingRestricted, false);
+  assert.equal(authPublic.isGuestAllowed, true);
+});
+
+test('Access Mode Resolver: preserves easy guest mode in local development', () => {
+  const devRes = resolveAccessMode({ nodeEnv: 'development' });
+  assert.equal(devRes.mode, 'development');
+  assert.equal(devRes.isStagingRestricted, false);
+  assert.equal(devRes.isGuestAllowed, true);
+
+  // Honored staging override in local dev
+  const stagingDevRes = resolveAccessMode({ nodeEnv: 'development', rawAccessMode: 'staging' });
+  assert.equal(stagingDevRes.mode, 'staging');
+  assert.equal(stagingDevRes.isStagingRestricted, true);
+  assert.equal(stagingDevRes.isGuestAllowed, false);
+});
+
+
+
+
 
 
 

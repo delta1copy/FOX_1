@@ -3,6 +3,7 @@ import {
   Compass, Plane, RefreshCw, AlertTriangle, ExternalLink, ShieldCheck,
   Search, Clock, MapPin, Gauge, Radio, Info
 } from 'lucide-react';
+import { apiFetch } from '../utils/api';
 
 interface AircraftData {
   hex: string;
@@ -33,7 +34,7 @@ export const AviationTracker: React.FC = () => {
   const fetchAviationTelemetry = async (targetCallsign: string) => {
     setIsLoading(true);
     try {
-      const res = await fetch(`/api/aviation/query?callsign=${encodeURIComponent(targetCallsign.trim())}`);
+      const res = await apiFetch(`/api/aviation/query?callsign=${encodeURIComponent(targetCallsign.trim())}`);
       const data = await res.json();
 
       if (data.data?.ac) {

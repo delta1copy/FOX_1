@@ -38,10 +38,11 @@ const TabLoadingFallback = () => (
     <div className="text-xs font-medium text-slate-400">Loading module...</div>
   </div>
 );
-import { auth } from './firebase';
+import { auth, loginWithGoogle, logoutUser } from './firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { extractSkillsFromText } from './utils/rules';
-import { Mail, Cpu, Plane } from 'lucide-react';
+import { extractSkillsFromText, isAuthorizedStagingEmail, DEFAULT_STAGING_OWNER_EMAIL } from './utils/rules';
+import { apiFetch } from './utils/api';
+import { Mail, Cpu, Plane, Lock, LogIn, LogOut, ShieldAlert, RefreshCw } from 'lucide-react';
 
 export type MainNavigationTab =
   | 'home'
@@ -139,12 +140,78 @@ PROJECTS
     } catch {}
   }, [applications]);
 
+  const [stagingState, setStagingState] = useState<{
+    isStaging: boolean;
+    isStagingAuthorized: boolean;
+    isOwner: boolean;
+    checked: boolean;
+  }>({
+    isStaging: false,
+    isStagingAuthorized: false,
+    isOwner: false,
+    checked: false
+  });
+  const [authActionLoading, setAuthActionLoading] = useState(false);
+  const [authActionError, setAuthActionError] = useState<string | null>(null);
+
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setCurrentUser(user);
-    });
-    return () => unsub();
-  }, []);
+    async function checkAuthAndStaging() {
+      try {
+        const res = await apiFetch('/api/auth/status');
+        if (res.ok) {
+          const data = await res.json();
+          setStagingState({
+            isStaging: Boolean(data.accessMode === 'staging' || data.stagingRestricted),
+            isStagingAuthorized: Boolean(data.isStagingAuthorized),
+            isOwner: Boolean(data.isOwner),
+            checked: true
+          });
+        } else {
+          // Fail closed to restricted staging mode
+          setStagingState(prev => ({
+            ...prev,
+            isStaging: true,
+            isStagingAuthorized: false,
+            isOwner: false,
+            checked: true
+          }));
+        }
+      } catch {
+        // Fail closed to restricted staging mode
+        setStagingState(prev => ({
+          ...prev,
+          isStaging: true,
+          isStagingAuthorized: false,
+          isOwner: false,
+          checked: true
+        }));
+      }
+    }
+    checkAuthAndStaging();
+  }, [currentUser]);
+
+  const handleStagingGoogleLogin = async () => {
+    setAuthActionLoading(true);
+    setAuthActionError(null);
+    try {
+      await loginWithGoogle();
+    } catch (err: any) {
+      setAuthActionError(err.message || 'Google sign-in could not be completed.');
+    } finally {
+      setAuthActionLoading(false);
+    }
+  };
+
+  const handleStagingLogout = async () => {
+    setAuthActionLoading(true);
+    try {
+      await logoutUser();
+    } catch (err: any) {
+      setAuthActionError(err.message);
+    } finally {
+      setAuthActionLoading(false);
+    }
+  };
 
   const handleAddTrackedJob = (job: TrackedApplication) => {
     setApplications((prev) => [job, ...prev]);
@@ -214,6 +281,103 @@ PROJECTS
 
   const nextStep = getNextStepRecommendation();
 
+  // Requirement 2.C: Keep dashboard locked while status is loading or unavailable
+  if (!stagingState.checked) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-slate-950 font-sans text-slate-100 p-6 select-none">
+        <div className="w-full max-w-sm p-8 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-2xl space-y-4 text-center">
+          <div className="mx-auto w-14 h-14 rounded-2xl bg-gradient-to-tr from-pink-500 to-purple-600 flex items-center justify-center text-2xl shadow-lg shadow-purple-500/20 animate-pulse">
+            🦊
+          </div>
+          <div className="space-y-1">
+            <h1 className="text-sm font-bold text-white tracking-tight">Verifying Environment Access</h1>
+            <p className="text-[11px] text-slate-400">Authorizing secure workspace session...</p>
+          </div>
+          <div className="flex items-center justify-center gap-2 pt-2 text-xs text-purple-400 font-mono">
+            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            <span>Establishing zero-trust session</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Staging Access Gate: In staging mode, unauthenticated access and unauthorized accounts are blocked
+  if (stagingState.isStaging) {
+    if (!currentUser) {
+      return (
+        <div className="flex h-screen w-screen items-center justify-center bg-slate-950 font-sans text-slate-100 p-6 select-none">
+          <div className="w-full max-w-md p-8 rounded-3xl bg-slate-900/90 border border-purple-500/30 shadow-2xl space-y-6 text-center">
+            <div className="mx-auto w-16 h-16 rounded-2xl bg-gradient-to-tr from-purple-600 to-pink-500 flex items-center justify-center shadow-lg shadow-purple-500/20 text-3xl">
+              🦊
+            </div>
+            <div className="space-y-2">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-500/20 border border-purple-500/30 text-purple-300 text-xs font-semibold">
+                <Lock className="w-3.5 h-3.5" />
+                <span>Private Staging Environment</span>
+              </div>
+              <h1 className="text-xl font-black text-white tracking-tight">FOX AI Staging Access Gate</h1>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                This deployment is restricted to the project owner and authorized testing accounts. Guest mode is disabled in staging.
+              </p>
+            </div>
+
+            {authActionError && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs text-left">
+                {authActionError}
+              </div>
+            )}
+
+            <button
+              onClick={handleStagingGoogleLogin}
+              disabled={authActionLoading}
+              className="w-full flex items-center justify-center gap-3 py-3 px-4 rounded-xl bg-gradient-to-r from-pink-500 to-rose-500 hover:from-pink-600 hover:to-rose-600 text-white font-bold text-xs shadow-lg shadow-pink-500/20 transition-all cursor-pointer disabled:opacity-50"
+            >
+              {authActionLoading ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                <LogIn className="w-4 h-4" />
+              )}
+              <span>Sign in with Google</span>
+            </button>
+
+            <div className="pt-2 text-[11px] text-slate-500">
+              Restricted to authorized project administrators & testers.
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const isAuthorized = stagingState.isStagingAuthorized || isAuthorizedStagingEmail(currentUser.email);
+    if (!isAuthorized) {
+      return (
+        <div className="flex h-screen w-screen items-center justify-center bg-slate-950 font-sans text-slate-100 p-6 select-none">
+          <div className="w-full max-w-md p-8 rounded-3xl bg-slate-900/90 border border-rose-500/30 shadow-2xl space-y-6 text-center">
+            <div className="mx-auto w-16 h-16 rounded-2xl bg-rose-500/20 border border-rose-500/30 flex items-center justify-center text-rose-400">
+              <ShieldAlert className="w-8 h-8" />
+            </div>
+            <div className="space-y-2">
+              <h1 className="text-xl font-black text-white tracking-tight">Access Denied</h1>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Signed in as <span className="text-white font-medium">{currentUser.email}</span>. This private staging deployment is strictly limited to authorized testers.
+              </p>
+            </div>
+
+            <button
+              onClick={handleStagingLogout}
+              disabled={authActionLoading}
+              className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs border border-slate-700 transition-colors cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Sign Out / Switch Account</span>
+            </button>
+          </div>
+        </div>
+      );
+    }
+  }
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-950 font-sans text-slate-100 antialiased select-none">
       {/* 5-second Pink Mochi-Puff Introduction Experience */}
@@ -241,6 +405,11 @@ PROJECTS
                   <span className="px-1.5 py-0.2 rounded text-[10px] bg-pink-500/20 text-pink-300 font-mono font-bold">
                     v2.5
                   </span>
+                  {stagingState.isStaging && (
+                    <span className="px-1.5 py-0.2 rounded text-[9px] bg-amber-500/20 text-amber-300 font-mono font-bold border border-amber-500/30">
+                      STAGING
+                    </span>
+                  )}
                 </h1>
                 <p className="text-[10px] text-slate-400 font-medium">Job Application Assistant</p>
               </div>

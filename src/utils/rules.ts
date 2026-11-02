@@ -2356,3 +2356,382 @@ export class SlidingWindowRateLimiter {
   }
 }
 
+/**
+ * Server-side identity verification and staging access authorization.
+ */
+export interface VerifiedUserIdentity {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  name?: string;
+  isOwner: boolean;
+  isStagingAuthorized: boolean;
+}
+
+export const DEFAULT_STAGING_OWNER_EMAIL = 'charanvarma008@gmail.com';
+
+/**
+ * Checks if an email is authorized to access staging features.
+ */
+export function isAuthorizedStagingEmail(
+  email: string | undefined | null,
+  allowedList?: string[],
+  ownerEmail: string = DEFAULT_STAGING_OWNER_EMAIL
+): boolean {
+  if (!email || typeof email !== 'string') return false;
+  const normalized = email.trim().toLowerCase();
+  if (normalized === ownerEmail.trim().toLowerCase()) return true;
+  if (Array.isArray(allowedList)) {
+    return allowedList.map(e => e.trim().toLowerCase()).includes(normalized);
+  }
+  return false;
+}
+
+/**
+ * Validates Google/Firebase token claims structure.
+ */
+export function validateTokenClaimsPayload(
+  claims: any,
+  ownerEmail: string = DEFAULT_STAGING_OWNER_EMAIL,
+  allowedList?: string[]
+): VerifiedUserIdentity | null {
+  if (!claims || typeof claims !== 'object') return null;
+  const uid = claims.sub || claims.user_id || claims.localId;
+  if (!uid || typeof uid !== 'string') return null;
+  const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
+  const emailVerified = claims.email_verified === true || claims.email_verified === 'true' || claims.emailVerified === true;
+
+  const isOwner = Boolean(email && email === ownerEmail.trim().toLowerCase());
+  const isStagingAuthorized = isOwner || isAuthorizedStagingEmail(email, allowedList, ownerEmail);
+
+  return {
+    uid,
+    email,
+    emailVerified,
+    name: typeof claims.name === 'string' ? claims.name : (typeof claims.displayName === 'string' ? claims.displayName : undefined),
+    isOwner,
+    isStagingAuthorized
+  };
+}
+
+/**
+ * Safely decodes base64url or standard base64 string to utf8 string without external dependencies.
+ */
+function base64UrlDecode(str: string): string | null {
+  try {
+    let clean = str.replace(/-/g, '+').replace(/_/g, '/');
+    while (clean.length % 4 !== 0) {
+      clean += '=';
+    }
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(clean, 'base64').toString('utf8');
+    }
+    return atob(clean);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parses JWT token structure into header and payload without verifying signature.
+ * Returns null if token is malformed.
+ */
+export function parseJwtClaims(token: string): { header: Record<string, any>; payload: Record<string, any> } | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 3) return null;
+
+  try {
+    const headerStr = base64UrlDecode(parts[0]);
+    const payloadStr = base64UrlDecode(parts[1]);
+    if (!headerStr || !payloadStr) return null;
+
+    const header = JSON.parse(headerStr);
+    const payload = JSON.parse(payloadStr);
+
+    if (!header || typeof header !== 'object' || !payload || typeof payload !== 'object') {
+      return null;
+    }
+    return { header, payload };
+  } catch {
+    return null;
+  }
+}
+
+export interface FirebaseClaimsValidationResult {
+  valid: boolean;
+  error?: string;
+  identity?: VerifiedUserIdentity;
+}
+
+/**
+ * Authoritatively validates Firebase ID token claims against standard Firebase security specifications:
+ * - Audience matches expected project ID
+ * - Issuer matches https://securetoken.google.com/<projectId>
+ * - Subject (uid) is a non-empty string
+ * - Expiration is in the future (with 5-second clock skew tolerance)
+ * - Issued-at is in the past (with 5-minute clock skew tolerance)
+ */
+export function validateFirebaseJwtClaims(
+  claims: any,
+  expectedProjectId: string,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+  ownerEmail: string = DEFAULT_STAGING_OWNER_EMAIL,
+  allowedList?: string[]
+): FirebaseClaimsValidationResult {
+  if (!claims || typeof claims !== 'object') {
+    return { valid: false, error: 'Claims object is missing or invalid' };
+  }
+
+  // Audience check
+  if (claims.aud !== expectedProjectId) {
+    return {
+      valid: false,
+      error: `Invalid token audience "${claims.aud}". Expected project "${expectedProjectId}".`
+    };
+  }
+
+  // Issuer check
+  const expectedIssuer = `https://securetoken.google.com/${expectedProjectId}`;
+  if (claims.iss !== expectedIssuer) {
+    return {
+      valid: false,
+      error: `Invalid token issuer "${claims.iss}". Expected "${expectedIssuer}".`
+    };
+  }
+
+  // Subject (UID) check
+  if (!claims.sub || typeof claims.sub !== 'string' || claims.sub.trim() === '') {
+    return { valid: false, error: 'Invalid token subject (sub): must be a non-empty string.' };
+  }
+
+  // Expiration check (allow 5-second clock skew)
+  if (typeof claims.exp !== 'number' || claims.exp <= (nowSeconds - 5)) {
+    return { valid: false, error: 'Token has expired.' };
+  }
+
+  // Issued at check (allow 300-second future clock skew)
+  if (typeof claims.iat === 'number' && claims.iat > (nowSeconds + 300)) {
+    return { valid: false, error: 'Token issued in the future.' };
+  }
+
+  const identity = validateTokenClaimsPayload(claims, ownerEmail, allowedList);
+  if (!identity) {
+    return { valid: false, error: 'Failed to construct verified user identity from claims.' };
+  }
+
+  return { valid: true, identity };
+}
+
+/**
+ * Validates whether a request qualifies for secure local development bypass.
+ * CRITICAL SECURITY RULE:
+ * In production or staging mode, local dev bypass is ALWAYS false regardless of IP.
+ * In development, relies strictly on socket remoteAddress. NEVER trusts X-Forwarded-For.
+ */
+export function isSecureLocalDevRequest(params: {
+  isProductionOrStaging: boolean;
+  socketRemoteAddress?: string;
+}): boolean {
+  if (params.isProductionOrStaging) {
+    return false;
+  }
+
+  const raw = params.socketRemoteAddress?.trim();
+  if (!raw) return false;
+
+  const normalized = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  return normalized === '127.0.0.1' || normalized === '::1';
+}
+
+/**
+ * Evaluates whether an incoming API request is allowed in staging access mode.
+ */
+export function checkStagingApiAccess(params: {
+  isStaging: boolean;
+  isPublicRoute: boolean;
+  identity: VerifiedUserIdentity | null;
+}): { allowed: boolean; status?: number; error?: string } {
+  // If not running in staging mode, staging gate is inactive
+  if (!params.isStaging) {
+    return { allowed: true };
+  }
+
+  // Health and auth status endpoints remain public for uptime and client bootstrapping
+  if (params.isPublicRoute) {
+    return { allowed: true };
+  }
+
+  // Unauthenticated requests are rejected
+  if (!params.identity) {
+    return {
+      allowed: false,
+      status: 401,
+      error: 'Staging access restricted: Authentication is required to access FOX AI staging APIs.'
+    };
+  }
+
+  // Authenticated users must be in the staging authorized list or be the owner
+  if (!params.identity.isStagingAuthorized) {
+    return {
+      allowed: false,
+      status: 403,
+      error: `Forbidden: Account "${params.identity.email}" is not authorized to access this private staging environment.`
+    };
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * Evaluates whether a request is authorized to execute Dev Agent actions.
+ * Strict rules:
+ * - If in production or staging:
+ *   - Requires verified authentication (401 if unauthenticated)
+ *   - Strictly requires verified owner identity (403 if authenticated but not owner, e.g. tester)
+ * - If in local development:
+ *   - Requires loopback socket connection (401 if not loopback)
+ */
+export function checkDevAgentExecutionAccess(params: {
+  isProductionOrStaging: boolean;
+  identity: VerifiedUserIdentity | null;
+  socketRemoteAddress?: string;
+  ownerEmail?: string;
+}): { allowed: boolean; status?: number; error?: string } {
+  if (params.isProductionOrStaging) {
+    if (!params.identity) {
+      return {
+        allowed: false,
+        status: 401,
+        error: 'Authentication required: Developer action requires authorized owner authentication.'
+      };
+    }
+    if (!params.identity.isOwner) {
+      return {
+        allowed: false,
+        status: 403,
+        error: `Forbidden: Developer action requires verified owner credentials (${params.ownerEmail || DEFAULT_STAGING_OWNER_EMAIL}).`
+      };
+    }
+    return { allowed: true };
+  }
+
+  // Local development
+  const isLocalSocket = isSecureLocalDevRequest({
+    isProductionOrStaging: false,
+    socketRemoteAddress: params.socketRemoteAddress
+  });
+  if (!isLocalSocket) {
+    return {
+      allowed: false,
+      status: 401,
+      error: 'Unauthorized: Local dev action requires a loopback socket connection.'
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Sanitizes auth status response for public /api/auth/status endpoint.
+ * Explicitly strips any private owner email or tester allowlist disclosures.
+ */
+export function sanitizeAuthStatusResponse(params: {
+  identity: VerifiedUserIdentity | null;
+  isStagingMode: boolean;
+  isProduction: boolean;
+}): {
+  authenticated: boolean;
+  user: VerifiedUserIdentity | null;
+  stagingRestricted: boolean;
+  accessMode: string;
+  isStagingAuthorized: boolean;
+  isOwner: boolean;
+} {
+  return {
+    authenticated: Boolean(params.identity),
+    user: params.identity ? {
+      uid: params.identity.uid,
+      email: params.identity.email,
+      emailVerified: params.identity.emailVerified,
+      name: params.identity.name,
+      isOwner: params.identity.isOwner,
+      isStagingAuthorized: params.identity.isStagingAuthorized
+    } : null,
+    stagingRestricted: params.isStagingMode || params.isProduction,
+    accessMode: params.isStagingMode ? 'staging' : (params.isProduction ? 'production' : 'development'),
+    isStagingAuthorized: Boolean(params.identity?.isStagingAuthorized),
+    isOwner: Boolean(params.identity?.isOwner)
+  };
+}
+
+export type ResolvedAccessMode = 'staging' | 'production_public' | 'development';
+
+/**
+ * Resolves the application access mode with fail-closed security guarantees.
+ * Required behavior:
+ * 1. Local development (NODE_ENV !== 'production'):
+ *    - Defaults to 'development' (guest mode enabled).
+ *    - Explicit 'staging' override is honored for local testing.
+ * 2. Production deployment (NODE_ENV === 'production'):
+ *    - If FOX_AI_ACCESS_MODE is missing, empty, or undefined:
+ *      FAILS CLOSED TO 'staging' (requires Google Sign-In, guest mode disabled).
+ *    - If FOX_AI_ACCESS_MODE === 'staging': resolves to 'staging'.
+ *    - Public guest mode requires explicit dual confirmation:
+ *      rawAccessMode === 'public_production' AND explicitPublicProductionAuthorized === true.
+ *    - Any unrecognized or invalid value (e.g. 'dev', 'guest', 'bypass') fails closed to 'staging'.
+ */
+export function resolveAccessMode(params: {
+  nodeEnv?: string;
+  rawAccessMode?: string;
+  explicitPublicProductionAuthorized?: boolean;
+}): {
+  mode: ResolvedAccessMode;
+  isStagingRestricted: boolean;
+  isGuestAllowed: boolean;
+  reason: string;
+} {
+  const isProduction = (params.nodeEnv || '').trim().toLowerCase() === 'production';
+  const rawMode = (params.rawAccessMode || '').trim().toLowerCase();
+
+  if (!isProduction) {
+    if (rawMode === 'staging') {
+      return {
+        mode: 'staging',
+        isStagingRestricted: true,
+        isGuestAllowed: false,
+        reason: 'Explicit local staging mode override requested'
+      };
+    }
+    return {
+      mode: 'development',
+      isStagingRestricted: false,
+      isGuestAllowed: true,
+      reason: 'Local development environment default'
+    };
+  }
+
+  // In production: public production mode requires strict dual confirmation
+  if (rawMode === 'public_production' && params.explicitPublicProductionAuthorized === true) {
+    return {
+      mode: 'production_public',
+      isStagingRestricted: false,
+      isGuestAllowed: true,
+      reason: 'Explicitly authorized public production release'
+    };
+  }
+
+  // FAIL CLOSED TO STAGING IN PRODUCTION
+  return {
+    mode: 'staging',
+    isStagingRestricted: true,
+    isGuestAllowed: false,
+    reason: rawMode
+      ? `Unrecognized mode "${params.rawAccessMode}" failed closed to staging in production`
+      : 'Production environment defaulted to secure staging gate (FOX_AI_ACCESS_MODE missing)'
+  };
+}
+
+
+
+
+

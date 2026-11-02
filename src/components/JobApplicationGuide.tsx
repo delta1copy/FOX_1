@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { extractSkillsFromText, calculateJobMatch, getResumeTemplates, ResumeTemplateConfig } from '../utils/rules';
 import { TrackedApplication } from './ApplicationTracker';
+import { apiFetch } from '../utils/api';
 
 interface JobApplicationGuideProps {
   masterResumeText: string;
@@ -72,7 +73,7 @@ export const JobApplicationGuide: React.FC<JobApplicationGuideProps> = ({
     setIsExtracting(true);
 
     try {
-      const res = await fetch('/api/job/extract', {
+      const res = await apiFetch('/api/job/extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: jobUrl.trim() })
@@ -130,7 +131,7 @@ Highlight verified skills matching the requirements.
 Output tailored resume in clean, structured markdown.`;
 
     try {
-      const res = await fetch('/api/gemini/generate', {
+      const res = await apiFetch('/api/gemini/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

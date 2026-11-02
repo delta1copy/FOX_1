@@ -3,6 +3,7 @@ import {
   Briefcase, CheckCircle2, Clock, AlertTriangle, ShieldAlert,
   ExternalLink, Trash2, Mail, Check, Eye, RefreshCw, Copy, CheckSquare
 } from 'lucide-react';
+import { apiFetch } from '../utils/api';
 
 export interface TrackedApplication {
   id: string;
@@ -97,7 +98,7 @@ export const ApplicationTracker: React.FC<ApplicationTrackerProps> = ({
   const handleCheckConfirmationEmail = async (app: TrackedApplication) => {
     setIsCheckingEmail(true);
     try {
-      const res = await fetch('/api/email/check-confirmation', {
+      const res = await apiFetch('/api/email/check-confirmation', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

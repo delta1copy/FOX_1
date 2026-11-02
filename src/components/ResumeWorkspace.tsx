@@ -4,6 +4,7 @@ import {
   Download, ArrowRight, ShieldCheck, Link2, Copy, Check, Eye, Edit3
 } from 'lucide-react';
 import { extractSkillsFromText, calculateJobMatch, ParsedResumeProfile } from '../utils/rules';
+import { apiFetch } from '../utils/api';
 
 interface ResumeWorkspaceProps {
   onAddToTracker?: (job: {
@@ -84,7 +85,7 @@ PROJECTS
     setIsExtractingJob(true);
 
     try {
-      const res = await fetch('/api/job/extract', {
+      const res = await apiFetch('/api/job/extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: jobUrlInput.trim() })
@@ -144,7 +145,7 @@ Generate three distinct sections separated by "===SECTION_SPLIT===":
 3. 5 High-Probability Technical & Behavioral Interview Preparation Questions`;
 
     try {
-      const res = await fetch('/api/gemini/generate', {
+      const res = await apiFetch('/api/gemini/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
