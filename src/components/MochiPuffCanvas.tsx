@@ -211,13 +211,16 @@ export const MochiPuffCanvas: React.FC<MochiPuffCanvasProps> = ({
     const animate = (time: number) => {
       animationFrameId = requestAnimationFrame(animate);
 
-      // FPS tracking
+      // FPS tracking: only trigger React state updates when interactive HUD is active and changed
       frameCount++;
       if (time - fpsTimer >= 1000) {
-        setFps(frameCount);
+        if (interactive) {
+          setFps((prev) => (Math.abs(prev - frameCount) >= 2 ? frameCount : prev));
+          const calls = renderer.info.render.calls;
+          setDrawCalls((prev) => (prev !== calls ? calls : prev));
+        }
         frameCount = 0;
         fpsTimer = time;
-        setDrawCalls(renderer.info.render.calls);
       }
 
       // Update preset colors if changed
@@ -297,7 +300,7 @@ export const MochiPuffCanvas: React.FC<MochiPuffCanvasProps> = ({
   }, [selectedPresetId]);
 
   return (
-    <div className="relative w-full h-full min-h-[340px] flex flex-col items-center justify-center rounded-2xl overflow-hidden bg-slate-900/60 border border-slate-800 shadow-xl backdrop-blur-sm">
+    <div className={`relative w-full h-full ${interactive ? 'min-h-[340px]' : ''} flex flex-col items-center justify-center rounded-2xl overflow-hidden bg-slate-900/60 border border-slate-800 shadow-xl backdrop-blur-sm`}>
       {/* Three.js Canvas Container */}
       <div
         ref={mountRef}

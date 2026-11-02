@@ -11,21 +11,33 @@ import {
   Clock, AlertCircle, Search, HelpCircle, Layers, ExternalLink
 } from 'lucide-react';
 import { IntroScreen } from './components/IntroScreen';
-import { MochiPuffCanvas } from './components/MochiPuffCanvas';
-import { AskFoxChat } from './components/AskFoxChat';
-import { ResearchAgent } from './components/ResearchAgent';
-import { ResumeWorkspace } from './components/ResumeWorkspace';
-import { JobApplicationGuide } from './components/JobApplicationGuide';
-import { ApplicationTracker, TrackedApplication } from './components/ApplicationTracker';
-import { ScienceWorkbench } from './components/ScienceWorkbench';
-import { MochiStudio } from './components/MochiStudio';
-import { DocumentsView } from './components/DocumentsView';
-import { TaskHistoryView } from './components/TaskHistoryView';
-import { SettingsModal } from './components/SettingsModal';
-import { EmailVerificationCenter } from './components/EmailVerificationCenter';
-import { DevAgentStudio } from './components/DevAgentStudio';
-import { ToolRegistryView } from './components/ToolRegistryView';
-import { AviationTracker } from './components/AviationTracker';
+import type { TrackedApplication } from './components/ApplicationTracker';
+
+// Code-split heavy tab views and 3D canvas for instant initial load and reduced startup memory
+const MochiPuffCanvas = React.lazy(() => import('./components/MochiPuffCanvas').then(m => ({ default: m.MochiPuffCanvas })));
+const AskFoxChat = React.lazy(() => import('./components/AskFoxChat').then(m => ({ default: m.AskFoxChat })));
+const ResearchAgent = React.lazy(() => import('./components/ResearchAgent').then(m => ({ default: m.ResearchAgent })));
+const ResumeWorkspace = React.lazy(() => import('./components/ResumeWorkspace').then(m => ({ default: m.ResumeWorkspace })));
+const JobApplicationGuide = React.lazy(() => import('./components/JobApplicationGuide').then(m => ({ default: m.JobApplicationGuide })));
+const ApplicationTracker = React.lazy(() => import('./components/ApplicationTracker').then(m => ({ default: m.ApplicationTracker })));
+const ScienceWorkbench = React.lazy(() => import('./components/ScienceWorkbench').then(m => ({ default: m.ScienceWorkbench })));
+const MochiStudio = React.lazy(() => import('./components/MochiStudio').then(m => ({ default: m.MochiStudio })));
+const DocumentsView = React.lazy(() => import('./components/DocumentsView').then(m => ({ default: m.DocumentsView })));
+const TaskHistoryView = React.lazy(() => import('./components/TaskHistoryView').then(m => ({ default: m.TaskHistoryView })));
+const SettingsModal = React.lazy(() => import('./components/SettingsModal').then(m => ({ default: m.SettingsModal })));
+const EmailVerificationCenter = React.lazy(() => import('./components/EmailVerificationCenter').then(m => ({ default: m.EmailVerificationCenter })));
+const DevAgentStudio = React.lazy(() => import('./components/DevAgentStudio').then(m => ({ default: m.DevAgentStudio })));
+const ToolRegistryView = React.lazy(() => import('./components/ToolRegistryView').then(m => ({ default: m.ToolRegistryView })));
+const AviationTracker = React.lazy(() => import('./components/AviationTracker').then(m => ({ default: m.AviationTracker })));
+
+const TabLoadingFallback = () => (
+  <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center space-y-3">
+    <div className="w-10 h-10 rounded-2xl bg-pink-500/10 border border-pink-500/20 flex items-center justify-center animate-pulse">
+      <Sparkles className="w-5 h-5 text-pink-400" />
+    </div>
+    <div className="text-xs font-medium text-slate-400">Loading module...</div>
+  </div>
+);
 import { auth } from './firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { extractSkillsFromText } from './utils/rules';
@@ -459,7 +471,9 @@ PROJECTS
               <span className="text-emerald-400 text-[10px]">READY</span>
             </div>
             <div className="w-full h-24 rounded-xl overflow-hidden border border-slate-800 relative bg-slate-900 group">
-              <MochiPuffCanvas currentPresetId={mochiPreset} interactive={false} />
+              <React.Suspense fallback={<div className="w-full h-full flex items-center justify-center text-[10px] text-slate-500 font-mono animate-pulse">LOADING 3D...</div>}>
+                <MochiPuffCanvas currentPresetId={mochiPreset} interactive={false} />
+              </React.Suspense>
               <button
                 onClick={() => setActiveTab('studio')}
                 className="absolute inset-0 bg-slate-950/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-xs font-semibold text-white transition-opacity cursor-pointer"
@@ -472,6 +486,7 @@ PROJECTS
 
         {/* Right Main Content Viewport */}
         <main className="flex-1 flex flex-col h-full overflow-hidden p-4 bg-slate-950">
+          <React.Suspense fallback={<TabLoadingFallback />}>
           {/* TAB: DASHBOARD HOME (Answering the 3 Core Questions) */}
           {activeTab === 'home' && (
             <div className="h-full overflow-y-auto space-y-6 max-w-6xl mx-auto w-full pb-10">
@@ -821,11 +836,16 @@ PROJECTS
               <TaskHistoryView />
             </div>
           )}
+          </React.Suspense>
         </main>
       </div>
 
       {/* Settings & Auth Modal */}
-      <SettingsModal isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} />
+      {isSettingsOpen && (
+        <React.Suspense fallback={null}>
+          <SettingsModal isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} />
+        </React.Suspense>
+      )}
     </div>
   );
 }

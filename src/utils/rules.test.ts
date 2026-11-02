@@ -23,7 +23,16 @@ import {
   resolveSafeRedirectTarget,
   safeFetchWithSsrfGuard,
   readBoundedResponseBody,
-  DEFAULT_MAX_RESPONSE_BYTES
+  DEFAULT_MAX_RESPONSE_BYTES,
+  cleanResumeDocumentText,
+  detectAtsLayoutTraps,
+  MAX_RESUME_INPUT_CHARS,
+  isPrivateOrReservedIp,
+  checkIpProhibition,
+  parseIpv4,
+  parseIpv6,
+  validateHostnameDns,
+  SlidingWindowRateLimiter
 } from './rules';
 
 test('SSRF Guard: blocks localhost and loopback addresses', () => {
@@ -905,3 +914,582 @@ test('Redirect SSRF Guard: safeFetchWithSsrfGuard succeeds within maxBodyBytes l
   assert.equal(result.status, 200);
   assert.equal(result.text, body);
 });
+
+// ============================================================================
+// Task 4A: Safe Resume Text Normalization Tests
+// ============================================================================
+
+test('Resume Text Cleaner: handles empty and whitespace-only input safely', () => {
+  const emptyRes = cleanResumeDocumentText('');
+  assert.equal(emptyRes.sanitizedText, '');
+  assert.deepEqual(emptyRes.detectedSections, []);
+  assert.equal(emptyRes.wordCount, 0);
+  assert.equal(emptyRes.hasLayoutTraps, false);
+
+  const whitespaceRes = cleanResumeDocumentText('   \n\t\r\n   ');
+  assert.equal(whitespaceRes.sanitizedText, '');
+  assert.deepEqual(whitespaceRes.detectedSections, []);
+  assert.equal(whitespaceRes.wordCount, 0);
+  assert.equal(whitespaceRes.hasLayoutTraps, false);
+
+  const zeroWidthOnly = cleanResumeDocumentText('\u200B\uFEFF\u00A0 \u202F\u2060');
+  assert.equal(zeroWidthOnly.sanitizedText, '');
+  assert.deepEqual(zeroWidthOnly.detectedSections, []);
+  assert.equal(zeroWidthOnly.wordCount, 0);
+  assert.equal(zeroWidthOnly.hasLayoutTraps, false);
+});
+
+test('Resume Text Cleaner: normalizes NBSP, Unicode spaces, and zero-width characters', () => {
+  const raw = 'Senior\u00A0Software\u202FEngineer\u200Bat\uFEFFTechCorp\u2060Systems';
+  const res = cleanResumeDocumentText(raw);
+
+  assert.equal(res.sanitizedText, 'Senior Software Engineer at TechCorp Systems');
+  assert.equal(res.wordCount, 6);
+  assert.equal(/[\u200B\uFEFF\u2060\u00A0\u202F]/.test(res.sanitizedText), false);
+});
+
+test('Resume Text Cleaner: normalizes smart quotes and Unicode dash variants without meaning change', () => {
+  const raw = '“Lead Developer” – CloudNova ‘2022—Present’ − System Architect';
+  const res = cleanResumeDocumentText(raw);
+
+  assert.equal(res.sanitizedText, '"Lead Developer" - CloudNova \'2022-Present\' - System Architect');
+  assert.equal(/[\u201C\u201D\u2018\u2019\u2013\u2014\u2212]/.test(res.sanitizedText), false);
+});
+
+test('Resume Text Cleaner: normalizes line endings and collapses excessive blank lines', () => {
+  const raw = 'SUMMARY\r\n\r\n\r\n\r\nSoftware Engineer with 8 years experience.\r\n\r\n\r\n\r\nEXPERIENCE\r\nCloud Corp';
+  const res = cleanResumeDocumentText(raw);
+
+  assert.ok(!res.sanitizedText.includes('\r'));
+  assert.ok(!res.sanitizedText.includes('\n\n\n'));
+  assert.equal(res.sanitizedText, 'SUMMARY\n\nSoftware Engineer with 8 years experience.\n\nEXPERIENCE\nCloud Corp');
+  assert.deepEqual(res.detectedSections, ['Summary', 'Experience']);
+});
+
+test('Resume Text Cleaner: detects common section headings without inventing missing sections', () => {
+  const resume = `
+    Alex Morgan
+    alex@example.com
+
+    PROFESSIONAL SUMMARY:
+    Senior systems architect specializing in high-throughput cloud infrastructure.
+
+    WORK EXPERIENCE:
+    Lead Engineer at CloudNova (2020 - Present)
+    - Designed distributed systems.
+
+    EDUCATION:
+    B.S. in Computer Science, UC Berkeley
+
+    TECHNICAL SKILLS:
+    TypeScript, Node.js, React, Express, Firebase
+
+    KEY PROJECTS:
+    High-Performance Event Bus
+
+    CERTIFICATIONS:
+    Google Cloud Professional Cloud Architect
+  `;
+
+  const res = cleanResumeDocumentText(resume);
+  assert.deepEqual(res.detectedSections, [
+    'Summary',
+    'Experience',
+    'Education',
+    'Skills',
+    'Projects',
+    'Certifications'
+  ]);
+
+  // Negative test: verify ordinary sentence mentioning 'experience' or 'skills' does NOT trigger section heading
+  const nonHeading = `
+    Alex Morgan
+    I have extensive experience and diverse skills in building web applications.
+  `;
+  const nonHeadingRes = cleanResumeDocumentText(nonHeading);
+  assert.deepEqual(nonHeadingRes.detectedSections, []);
+});
+
+test('Resume Text Cleaner: calculates consistent and documented word count', () => {
+  const text = 'Senior Full-Stack & AI Systems Engineer with 6+ years of experience.';
+  const res = cleanResumeDocumentText(text);
+
+  // 10 non-empty whitespace tokens: Senior, Full-Stack, &, AI, Systems, Engineer, with, 6+, years, of, experience. -> 11 words
+  const expectedTokens = text.trim().split(/\s+/).filter(Boolean).length;
+  assert.equal(res.wordCount, expectedTokens);
+  assert.equal(res.wordCount, 11);
+});
+
+test('Resume Text Cleaner: detects tab-heavy and repeated-pipe layout risks', () => {
+  // 1. Table with repeated pipes
+  const tableRaw = `
+    | Skill | Level | Experience |
+    |---|---|---|
+    | TypeScript | Expert | 6 years |
+    | Node.js | Advanced | 5 years |
+  `;
+  const tableRes = cleanResumeDocumentText(tableRaw);
+  assert.equal(tableRes.hasLayoutTraps, true);
+  assert.equal(detectAtsLayoutTraps(tableRaw), true);
+
+  // 2. Tab-heavy multi-column layout
+  const tabRaw = "Company\tRole\tDates\nAcme Corp\tSenior Dev\t2020-2024";
+  const tabRes = cleanResumeDocumentText(tabRaw);
+  assert.equal(tabRes.hasLayoutTraps, true);
+  assert.equal(detectAtsLayoutTraps(tabRaw), true);
+
+  // 3. Safe contact line with 1 or 2 pipes (standard non-tabular resume format)
+  const safeContact = "Alex Morgan | alex@example.com | (555) 234-5678 | San Francisco, CA";
+  // Note: safeContact has 3 pipes which indicates 4 fields, let's test 2 pipes (email | phone | city)
+  const standardContact = "alex@example.com | (555) 234-5678 | San Francisco, CA";
+  const contactRes = cleanResumeDocumentText(standardContact);
+  assert.equal(contactRes.hasLayoutTraps, false);
+  assert.equal(detectAtsLayoutTraps(standardContact), false);
+});
+
+test('Resume Text Cleaner: preserves names, employers, dates, contact details, and achievements unaltered', () => {
+  const masterResume = `Alex Morgan
+alex.morgan@example.com | (555) 234-5678 | San Francisco, CA | https://github.com/alexmorgan
+
+PROFESSIONAL SUMMARY
+Senior Full-Stack & AI Systems Engineer with 6+ years of experience designing high-throughput web applications.
+
+WORK EXPERIENCE
+Senior Full-Stack Engineer | CloudNova Solutions (2022 - Present)
+- Engineered scalable React/Node.js web portals serving 250,000+ active users with sub-100ms response latencies.
+- Built interactive 3D WebGL data visualizations using Three.js with custom GLSL shaders, reducing render memory consumption by 35%.
+
+Software Engineer | Quantum Data Labs (2019 - 2022)
+- Developed responsive web interfaces in TypeScript and Tailwind CSS.
+- Automated document ingestion pipelines, extracting semi-structured metadata from over 50,000 documents weekly.
+
+EDUCATION
+B.S. in Computer Science | University of California, Berkeley (2015 - 2019)
+GPA: 3.85 / 4.0
+
+TECHNICAL SKILLS
+C++, C#, .NET, TypeScript, React, Node.js, Express, Three.js, WebGL, Docker, Firebase, PostgreSQL`;
+
+  const res = cleanResumeDocumentText(masterResume);
+
+  // Verify exact factual details are preserved without modification
+  assert.ok(res.sanitizedText.includes('Alex Morgan'));
+  assert.ok(res.sanitizedText.includes('alex.morgan@example.com'));
+  assert.ok(res.sanitizedText.includes('(555) 234-5678'));
+  assert.ok(res.sanitizedText.includes('https://github.com/alexmorgan'));
+  assert.ok(res.sanitizedText.includes('CloudNova Solutions (2022 - Present)'));
+  assert.ok(res.sanitizedText.includes('Quantum Data Labs (2019 - 2022)'));
+  assert.ok(res.sanitizedText.includes('250,000+ active users'));
+  assert.ok(res.sanitizedText.includes('sub-100ms response latencies'));
+  assert.ok(res.sanitizedText.includes('reducing render memory consumption by 35%'));
+  assert.ok(res.sanitizedText.includes('GPA: 3.85 / 4.0'));
+  assert.ok(res.sanitizedText.includes('C++, C#, .NET'));
+  assert.equal(res.detectedSections.includes('Summary'), true);
+  assert.equal(res.detectedSections.includes('Experience'), true);
+  assert.equal(res.detectedSections.includes('Education'), true);
+  assert.equal(res.detectedSections.includes('Skills'), true);
+});
+
+test('Resume Text Cleaner: safely handles input at and above the 30,000 character limit', () => {
+  assert.equal(MAX_RESUME_INPUT_CHARS, 30000);
+
+  // 1. Exactly 30,000 characters
+  const exactInput = 'A'.repeat(30000);
+  const exactRes = cleanResumeDocumentText(exactInput);
+  assert.equal(exactRes.sanitizedText.length, 30000);
+  assert.equal(exactRes.wordCount, 1);
+
+  // 2. Oversized input (35,000 characters): safely truncated to 30,000 characters
+  const oversized = 'B'.repeat(35000);
+  const overRes = cleanResumeDocumentText(oversized);
+  assert.equal(overRes.sanitizedText.length, 30000);
+  assert.equal(overRes.wordCount, 1);
+
+  // 3. Oversized structured resume: first 30,000 characters are sanitized, remainder safely discarded
+  const structuredOversized = 'SUMMARY\nLeading Engineer\n\nEXPERIENCE\n' + 'Relevant bullet points.\n'.repeat(1800);
+  assert.ok(structuredOversized.length > 30000);
+  const structRes = cleanResumeDocumentText(structuredOversized);
+  assert.ok(structRes.sanitizedText.length <= 30000);
+  assert.ok(structRes.sanitizedText.startsWith('SUMMARY\nLeading Engineer\n\nEXPERIENCE'));
+});
+
+test('Resume Text Cleaner: handles malformed, mixed Unicode, and code-like inputs without execution', () => {
+  const codeInjection = `
+    Alex Morgan
+    <script>alert("xss")</script>
+    SELECT * FROM candidate_resumes WHERE '1'='1';
+    rm -rf /tmp/test
+    Résumé & Café • 🚀 Systems Engineer
+  `;
+
+  const res = cleanResumeDocumentText(codeInjection);
+  // Pure string: tags are treated as literal text, never executed
+  assert.ok(res.sanitizedText.includes('<script>alert("xss")</script>'));
+  assert.ok(res.sanitizedText.includes("SELECT * FROM candidate_resumes WHERE '1'='1';"));
+  assert.ok(res.sanitizedText.includes('Résumé & Café • 🚀 Systems Engineer'));
+  assert.ok(res.wordCount > 10);
+});
+
+test('Resume Text Cleaner: preserves U+200C (ZWNJ) and U+200D (ZWJ) in Indic text and emoji sequences', () => {
+  // 1. Indic Malayalam script with ZWNJ (U+200C) and Devanagari with ZWJ (U+200D)
+  const indicText = 'സം\u200Cയോ\u200Dഗം Developer';
+  const indicRes = cleanResumeDocumentText(indicText);
+  assert.equal(indicRes.sanitizedText, 'സം\u200Cയോ\u200Dഗം Developer');
+  assert.ok(indicRes.sanitizedText.includes('\u200C'));
+  assert.ok(indicRes.sanitizedText.includes('\u200D'));
+  assert.equal(indicRes.wordCount, 2);
+
+  // 2. Composite Emoji sequence with ZWJ (U+200D) - should remain a single unit, NOT split by space
+  const emojiSequence = 'Software Engineer \u{1F468}\u200D\u{1F4BB}';
+  const emojiRes = cleanResumeDocumentText(emojiSequence);
+  assert.equal(emojiRes.sanitizedText, 'Software Engineer \u{1F468}\u200D\u{1F4BB}');
+  assert.ok(emojiRes.sanitizedText.includes('\u200D'));
+  assert.ok(!emojiRes.sanitizedText.includes('\u{1F468} \u{1F4BB}')); // Ensure no space was inserted between emoji components
+  assert.equal(emojiRes.wordCount, 3);
+
+  // 3. Spacing noise (U+200B) in the same text still properly converts to space without clumping
+  const mixedText = 'Senior\u200BEngineer സം\u200Cയോ\u200Dഗം \u{1F468}\u200D\u{1F4BB}';
+  const mixedRes = cleanResumeDocumentText(mixedText);
+  assert.equal(mixedRes.sanitizedText, 'Senior Engineer സം\u200Cയോ\u200Dഗം \u{1F468}\u200D\u{1F4BB}');
+  assert.ok(mixedRes.sanitizedText.includes('\u200C'));
+  assert.ok(mixedRes.sanitizedText.includes('\u200D'));
+  assert.equal(/[\u200B\uFEFF\u2060]/.test(mixedRes.sanitizedText), false);
+  assert.equal(mixedRes.wordCount, 4);
+});
+
+test('Special-Purpose IP: IPv4 Carrier-Grade NAT (100.64.0.0/10) boundary and exclusion checks', () => {
+  // Inside CGNAT range (100.64.0.0 to 100.127.255.255)
+  assert.equal(isPrivateOrReservedIp('100.64.0.0'), true, 'Start boundary 100.64.0.0 must be blocked');
+  assert.equal(isPrivateOrReservedIp('100.64.0.1'), true, 'First usable host must be blocked');
+  assert.equal(isPrivateOrReservedIp('100.100.50.25'), true, 'Mid-range address must be blocked');
+  assert.equal(isPrivateOrReservedIp('100.127.255.255'), true, 'End boundary 100.127.255.255 must be blocked');
+
+  // Reason verification
+  const checkStart = checkIpProhibition('100.64.0.1');
+  assert.equal(checkStart.prohibited, true);
+  assert.ok(checkStart.reason?.includes('Carrier-Grade NAT'));
+
+  // Immediately outside CGNAT range
+  assert.equal(isPrivateOrReservedIp('100.63.255.255'), false, '100.63.255.255 immediately before range is allowed');
+  assert.equal(isPrivateOrReservedIp('100.128.0.0'), false, '100.128.0.0 immediately after range is allowed');
+  assert.equal(isPrivateOrReservedIp('101.64.0.1'), false, '101.64.0.1 with different first octet is allowed');
+  assert.equal(isPrivateOrReservedIp('99.64.0.1'), false, '99.64.0.1 is allowed');
+
+  // IPv4-mapped IPv6 CGNAT addresses
+  assert.equal(isPrivateOrReservedIp('::ffff:100.64.0.1'), true, 'IPv4-mapped CGNAT must be blocked');
+  assert.equal(isPrivateOrReservedIp('::ffff:100.127.255.255'), true, 'IPv4-mapped CGNAT upper boundary must be blocked');
+  assert.equal(checkIpProhibition('::ffff:100.64.0.1').reason?.includes('Carrier-Grade NAT'), true);
+
+  // URL level checks via isSafePublicUrl
+  assert.equal(isSafePublicUrl('http://100.64.0.1/jobs').safe, false);
+  assert.equal(isSafePublicUrl('http://100.127.255.255:8080/apply').safe, false);
+  assert.equal(isSafePublicUrl('http://[::ffff:100.64.0.1]/careers').safe, false);
+  assert.equal(isSafePublicUrl('http://100.63.255.255/jobs').safe, true);
+  assert.equal(isSafePublicUrl('http://100.128.0.1/jobs').safe, true);
+});
+
+test('Special-Purpose IP: IPv4 Benchmarking (198.18.0.0/15) boundary and exclusion checks', () => {
+  // Inside Benchmarking range (198.18.0.0 to 198.19.255.255)
+  assert.equal(isPrivateOrReservedIp('198.18.0.0'), true, 'Start boundary 198.18.0.0 must be blocked');
+  assert.equal(isPrivateOrReservedIp('198.18.0.1'), true, 'First host 198.18.0.1 must be blocked');
+  assert.equal(isPrivateOrReservedIp('198.18.254.10'), true, 'Mid-range address must be blocked');
+  assert.equal(isPrivateOrReservedIp('198.19.0.1'), true, 'Second octet 19 must be blocked');
+  assert.equal(isPrivateOrReservedIp('198.19.255.255'), true, 'End boundary 198.19.255.255 must be blocked');
+
+  // Reason verification
+  const checkBench = checkIpProhibition('198.18.0.1');
+  assert.equal(checkBench.prohibited, true);
+  assert.ok(checkBench.reason?.includes('Benchmarking'));
+
+  // Immediately outside Benchmarking range
+  assert.equal(isPrivateOrReservedIp('198.17.255.255'), false, '198.17.255.255 immediately before range is allowed');
+  assert.equal(isPrivateOrReservedIp('198.20.0.0'), false, '198.20.0.0 immediately after range is allowed');
+  assert.equal(isPrivateOrReservedIp('197.18.0.1'), false, '197.18.0.1 is allowed');
+  assert.equal(isPrivateOrReservedIp('199.18.0.1'), false, '199.18.0.1 is allowed');
+
+  // IPv4-mapped IPv6 Benchmarking addresses
+  assert.equal(isPrivateOrReservedIp('::ffff:198.18.0.1'), true, 'IPv4-mapped benchmarking must be blocked');
+  assert.equal(isPrivateOrReservedIp('::ffff:198.19.255.255'), true, 'IPv4-mapped benchmarking upper boundary must be blocked');
+
+  // URL level checks via isSafePublicUrl
+  assert.equal(isSafePublicUrl('http://198.18.0.1/test').safe, false);
+  assert.equal(isSafePublicUrl('http://198.19.255.255:3000/metrics').safe, false);
+  assert.equal(isSafePublicUrl('http://[::ffff:198.18.0.1]/test').safe, false);
+  assert.equal(isSafePublicUrl('http://198.17.255.255/test').safe, true);
+  assert.equal(isSafePublicUrl('http://198.20.0.1/test').safe, true);
+});
+
+test('Special-Purpose IP: IPv6 6to4 relay (2002::/16) and IPv6 Documentation (2001:db8::/32)', () => {
+  // 1. IPv6 6to4 relay (2002::/16)
+  assert.equal(isPrivateOrReservedIp('2002::'), true, 'Start boundary 2002:: must be blocked');
+  assert.equal(isPrivateOrReservedIp('2002::1'), true, '2002::1 must be blocked');
+  assert.equal(isPrivateOrReservedIp('2002:c0a8:101::1'), true, '6to4 embedding 192.168.1.1 must be blocked');
+  assert.equal(isPrivateOrReservedIp('2002:6440::1'), true, '6to4 embedding 100.64.0.0 must be blocked');
+  assert.equal(isPrivateOrReservedIp('2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff'), true, 'Upper boundary must be blocked');
+
+  const check6to4 = checkIpProhibition('2002::1');
+  assert.equal(check6to4.prohibited, true);
+  assert.ok(check6to4.reason?.includes('6to4 relay'));
+
+  // Immediately outside 2002::/16
+  assert.equal(isPrivateOrReservedIp('2003::1'), false, '2003::1 outside 6to4 is allowed');
+
+  // 2. IPv6 Documentation range (2001:db8::/32)
+  assert.equal(isPrivateOrReservedIp('2001:db8::'), true, 'Start boundary 2001:db8:: must be blocked');
+  assert.equal(isPrivateOrReservedIp('2001:db8::1'), true, '2001:db8::1 must be blocked');
+  assert.equal(isPrivateOrReservedIp('2001:0db8::1'), true, 'Leading zero format 2001:0db8::1 must be blocked');
+  assert.equal(isPrivateOrReservedIp('2001:db8:ffff:ffff:ffff:ffff:ffff:ffff'), true, 'Upper boundary must be blocked');
+  assert.equal(isPrivateOrReservedIp('2001:0db8:0000:0000:0000:0000:0000:0001'), true, 'Fully expanded must be blocked');
+
+  const checkDoc = checkIpProhibition('2001:db8::1');
+  assert.equal(checkDoc.prohibited, true);
+  assert.ok(checkDoc.reason?.includes('documentation'));
+
+  // Critical non-prefix false-positive check: 2001:db88::1 is NOT in 2001:db8::/32!
+  assert.equal(isPrivateOrReservedIp('2001:db88::1'), false, '2001:db88::1 (0xdb88 != 0x0db8) must NOT be blocked');
+  assert.equal(isSafePublicUrl('http://[2001:db88::1]/test').safe, true, '2001:db88::1 URL must be permitted');
+
+  // Outside 2001:db8::/32
+  assert.equal(isPrivateOrReservedIp('2001:db7:ffff:ffff:ffff:ffff:ffff:ffff'), false, 'Immediately before db8 is allowed');
+  assert.equal(isPrivateOrReservedIp('2001:db9::'), false, 'Immediately after db8 is allowed');
+
+  // URL checks
+  assert.equal(isSafePublicUrl('http://[2002::1]/apply').safe, false);
+  assert.equal(isSafePublicUrl('http://[2002:c0a8:1::1]:8080/apply').safe, false);
+  assert.equal(isSafePublicUrl('http://[2001:db8::1]/test').safe, false);
+  assert.equal(isSafePublicUrl('http://[2001:0db8::1]/test').safe, false);
+  assert.equal(isSafePublicUrl('http://[2003::1]/apply').safe, true);
+});
+
+test('Special-Purpose IP: validates redirect guard targets and preserves ordinary public IPs', () => {
+  const base = 'https://careers.company.com/openings';
+
+  // Redirect targets targeting hardened ranges must be rejected
+  assert.equal(resolveSafeRedirectTarget(base, 'http://100.64.0.1/redirect').safe, false);
+  assert.equal(resolveSafeRedirectTarget(base, 'http://198.18.0.1/redirect').safe, false);
+  assert.equal(resolveSafeRedirectTarget(base, 'http://[2002::1]/redirect').safe, false);
+  assert.equal(resolveSafeRedirectTarget(base, 'http://[2001:db8::1]/redirect').safe, false);
+
+  // Safe redirect targets continue to pass
+  assert.equal(resolveSafeRedirectTarget(base, 'http://[2001:db88::1]/redirect').safe, true);
+  assert.equal(resolveSafeRedirectTarget(base, 'https://careers.google.com/results').safe, true);
+
+  // Preserved RFC 1918, loopback, and public IPs
+  assert.equal(isPrivateOrReservedIp('127.0.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('10.0.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('172.16.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('192.168.1.1'), true);
+  assert.equal(isPrivateOrReservedIp('169.254.169.254'), true);
+  assert.equal(isPrivateOrReservedIp('::1'), true);
+  assert.equal(isPrivateOrReservedIp('[::1]'), true);
+  assert.equal(isPrivateOrReservedIp('fe80::1'), true);
+  assert.equal(isPrivateOrReservedIp('fc00::1'), true);
+  assert.equal(isPrivateOrReservedIp('fd00::1'), true);
+
+  // Ordinary public IPs must remain allowed
+  assert.equal(isPrivateOrReservedIp('8.8.8.8'), false);
+  assert.equal(isPrivateOrReservedIp('1.1.1.1'), false);
+  assert.equal(isPrivateOrReservedIp('93.184.216.34'), false);
+  assert.equal(isPrivateOrReservedIp('2606:4700:4700::1111'), false);
+});
+
+test('DNS Rebinding Guard: validateHostnameDns identifies and rejects private or reserved IPs returned by DNS', async () => {
+  // 1. Literal private IP inputs
+  const loopbackRes = await validateHostnameDns('127.0.0.1');
+  assert.equal(loopbackRes.safe, false);
+
+  const cgnatRes = await validateHostnameDns('100.64.0.1');
+  assert.equal(cgnatRes.safe, false);
+
+  // 2. Mock DNS resolving to loopback / internal IPs
+  const mockLoopbackLookup = async (host: string) => ['127.0.0.1'];
+  const res1 = await validateHostnameDns('evil-rebind.attacker.com', mockLoopbackLookup);
+  assert.equal(res1.safe, false);
+  assert.ok(res1.reason?.includes('prohibited address 127.0.0.1'));
+
+  // 3. Mock DNS resolving to cloud metadata IP
+  const mockMetadataLookup = async (host: string) => ['169.254.169.254'];
+  const res2 = await validateHostnameDns('cloud-metadata.attacker.com', mockMetadataLookup);
+  assert.equal(res2.safe, false);
+  assert.ok(res2.reason?.includes('prohibited address 169.254.169.254'));
+
+  // 4. Mock DNS returning mixed records (one public, one private) - must be rejected!
+  const mockMixedLookup = async (host: string) => [
+    { address: '93.184.216.34', family: 4 },
+    { address: '10.0.0.1', family: 4 }
+  ];
+  const res3 = await validateHostnameDns('mixed.attacker.com', mockMixedLookup);
+  assert.equal(res3.safe, false);
+  assert.ok(res3.reason?.includes('prohibited address 10.0.0.1'));
+
+  // 5. Mock DNS resolving to IPv6 6to4 or ULA
+  const mockIpv6UlaLookup = async (host: string) => ['fc00::1'];
+  const res4 = await validateHostnameDns('ipv6-ula.attacker.com', mockIpv6UlaLookup);
+  assert.equal(res4.safe, false);
+  assert.ok(res4.reason?.includes('prohibited address fc00::1'));
+});
+
+test('DNS Rebinding Guard: validateHostnameDns safely permits verified public IPs', async () => {
+  // Public IPv4 record
+  const mockPublicLookup = async (host: string) => ['142.250.190.46'];
+  const res1 = await validateHostnameDns('careers.google.com', mockPublicLookup);
+  assert.equal(res1.safe, true);
+  assert.deepEqual(res1.addresses, ['142.250.190.46']);
+
+  // Public Dual-stack A/AAAA records
+  const mockDualStackLookup = async (host: string) => [
+    { address: '142.250.190.46', family: 4 },
+    { address: '2607:f8b0:4005:805::200e', family: 6 }
+  ];
+  const res2 = await validateHostnameDns('careers.google.com', mockDualStackLookup);
+  assert.equal(res2.safe, true);
+  assert.equal(res2.addresses?.length, 2);
+});
+
+test('DNS Rebinding Guard: safeFetchWithSsrfGuard intercepts and blocks initial domain resolving to private IP', async () => {
+  const mockFetch: typeof fetch = async () => new Response('Internal admin secret', { status: 200 });
+
+  const mockRebindLookup = async (host: string) => {
+    if (host === 'rebind.attacker.com') return ['127.0.0.1'];
+    return ['93.184.216.34'];
+  };
+
+  const result = await safeFetchWithSsrfGuard('http://rebind.attacker.com/internal-secret', {
+    fetchFn: mockFetch,
+    dnsLookupFn: mockRebindLookup
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 400);
+  assert.ok(result.error?.includes('DNS rebinding protection'));
+});
+
+test('DNS Rebinding Guard: safeFetchWithSsrfGuard intercepts and blocks redirect domain resolving to private IP', async () => {
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url === 'https://legit-redirector.com/forward') {
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'http://sneaky-rebind.com/admin' }
+      });
+    }
+    return new Response('Should not be reached', { status: 200 });
+  };
+
+  const mockDnsLookup = async (host: string) => {
+    if (host === 'legit-redirector.com') return ['93.184.216.34'];
+    if (host === 'sneaky-rebind.com') return ['192.168.1.50'];
+    return ['8.8.8.8'];
+  };
+
+  const result = await safeFetchWithSsrfGuard('https://legit-redirector.com/forward', {
+    fetchFn: mockFetch,
+    dnsLookupFn: mockDnsLookup
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 400);
+  assert.ok(result.error?.includes('DNS rebinding protection'));
+  assert.ok(result.error?.includes('192.168.1.50'));
+});
+
+test('DNS Rebinding Guard: safeFetchWithSsrfGuard allows safe public domain and preserves bounded response and headers', async () => {
+  const expectedBody = '<h1>Staff Infrastructure Engineer</h1><p>Kubernetes, Go, TypeScript</p>';
+  const mockFetch: typeof fetch = async () => {
+    return new Response(expectedBody, {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' }
+    });
+  };
+
+  const mockDnsLookup = async () => ['142.250.190.46'];
+
+  const result = await safeFetchWithSsrfGuard('https://careers.google.com/jobs/results/99248', {
+    fetchFn: mockFetch,
+    dnsLookupFn: mockDnsLookup,
+    maxBodyBytes: 10000
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 200);
+  assert.equal(result.finalUrl, 'https://careers.google.com/jobs/results/99248');
+  assert.equal(result.text, expectedBody);
+});
+
+test('Email Event Matcher: accurately extracts reference numbers and avoids false positive substring matches', () => {
+  const emailWithRef = {
+    subject: 'Thank you for applying to DeepMind - Application Received',
+    body: 'We have received your application for Bioinformatics Research Engineer. Ref: DM-1234.'
+  };
+
+  const apps = [
+    { id: 'app-1', company: 'DeepMind', role: 'Bioinformatics Research Engineer' }
+  ];
+
+  const res1 = matchJobEmailEvent(emailWithRef, apps);
+  assert.equal(res1.category, 'Application received');
+  assert.equal(res1.company, 'DeepMind');
+  assert.equal(res1.referenceNumber, 'DM-1234');
+  assert.notEqual(res1.referenceNumber, 'LYING');
+
+  // Email with "applying" but NO reference code should have undefined referenceNumber (not "LYING")
+  const emailWithoutRef = {
+    subject: 'Thank you for applying to DeepMind - Application Received',
+    body: 'We have received your application and will review it shortly.'
+  };
+
+  const res2 = matchJobEmailEvent(emailWithoutRef, apps);
+  assert.equal(res2.category, 'Application received');
+  assert.equal(res2.referenceNumber, undefined);
+
+  // verifyConfirmationEmail correctly extracts reference number
+  const confSample = 'Dear Alex, Thank you for applying to Anthropic. Your application reference is REQ-98124.';
+  const confRes = verifyConfirmationEmail(confSample, 'Anthropic', 'Systems Engineer');
+  assert.equal(confRes.isConfirmed, true);
+  assert.equal(confRes.referenceNumber, 'REQ-98124');
+  assert.notEqual(confRes.referenceNumber, 'LYING');
+});
+
+test('Rate Limiter: SlidingWindowRateLimiter enforces request limits and window resets', () => {
+  const limiter = new SlidingWindowRateLimiter({ windowMs: 60000, maxRequests: 3 });
+  const t0 = 1000000;
+
+  // Request 1: allowed
+  const r1 = limiter.check('client-1', t0);
+  assert.equal(r1.allowed, true);
+  assert.equal(r1.remaining, 2);
+
+  // Request 2: allowed
+  const r2 = limiter.check('client-1', t0 + 1000);
+  assert.equal(r2.allowed, true);
+  assert.equal(r2.remaining, 1);
+
+  // Request 3: allowed (at limit)
+  const r3 = limiter.check('client-1', t0 + 2000);
+  assert.equal(r3.allowed, true);
+  assert.equal(r3.remaining, 0);
+
+  // Request 4: rejected (exceeded)
+  const r4 = limiter.check('client-1', t0 + 3000);
+  assert.equal(r4.allowed, false);
+  assert.equal(r4.remaining, 0);
+
+  // Other client is isolated and allowed
+  const rOther = limiter.check('client-2', t0 + 3000);
+  assert.equal(rOther.allowed, true);
+  assert.equal(rOther.remaining, 2);
+
+  // After window expires (t0 + 60001), original request slides out and new request is allowed
+  const rAfter = limiter.check('client-1', t0 + 60001);
+  assert.equal(rAfter.allowed, true);
+
+  // Manual reset clears state
+  limiter.reset('client-1');
+  const rReset = limiter.check('client-1', t0 + 60002);
+  assert.equal(rReset.allowed, true);
+  assert.equal(rReset.remaining, 2);
+});
+
+
+
+

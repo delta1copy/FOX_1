@@ -14,6 +14,7 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(auth.currentUser);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
   const [firestoreStatus, setFirestoreStatus] = useState<'checking' | 'connected' | 'offline'>('checking');
 
   useEffect(() => {
@@ -30,10 +31,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
 
   const handleGoogleLogin = async () => {
     setIsLoggingIn(true);
+    setLoginError(null);
     try {
       await loginWithGoogle();
     } catch (err: any) {
-      alert(`Google Login Notice: ${err.message}`);
+      setLoginError(err.message || 'Authentication could not be completed.');
     } finally {
       setIsLoggingIn(false);
     }
@@ -58,6 +60,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
             Done
           </button>
         </div>
+
+        {loginError && (
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs flex items-start justify-between gap-2">
+            <span>{loginError}</span>
+            <button
+              onClick={() => setLoginError(null)}
+              className="text-amber-400 hover:text-amber-200 text-xs font-bold px-1"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         {/* Firebase Authentication Section */}
         <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">

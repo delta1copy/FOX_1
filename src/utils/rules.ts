@@ -57,6 +57,261 @@ export interface ResumeTemplateConfig {
 }
 
 /**
+ * IP and URL validation and SSRF prevention utilities.
+ * Enforces RFC 1918, RFC 3927, RFC 6598 (CGNAT), RFC 2544/5180 (Benchmarking),
+ * RFC 3056 (6to4), RFC 3849 (Documentation), RFC 4193 (ULA), RFC 4291 (Link-local),
+ * and IPv4-mapped / IPv4-compatible IPv6 rules.
+ */
+
+export interface IpCheckResult {
+  isIp: boolean;
+  prohibited: boolean;
+  reason?: string;
+  normalizedIp?: string;
+}
+
+/**
+ * Parses a standard dotted-decimal IPv4 string into 4 numeric octets.
+ * Rejects leading zeroes (except single '0') to prevent octal ambiguity.
+ */
+export function parseIpv4(raw: string): [number, number, number, number] | null {
+  const parts = raw.trim().split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const num = Number(part);
+    if (num < 0 || num > 255) return null;
+    octets.push(num);
+  }
+  return [octets[0], octets[1], octets[2], octets[3]];
+}
+
+/**
+ * Parses an IPv6 string into 8 16-bit hextet numbers (0x0000 - 0xffff).
+ * Safely handles brackets, :: expansion, and trailing IPv4-mapped/compatible decimal notation.
+ * Returns null if the string is not a syntactically valid IPv6 address.
+ */
+export function parseIpv6(raw: string): number[] | null {
+  let s = raw.trim();
+  if (s.startsWith('[') && s.endsWith(']')) {
+    s = s.slice(1, -1);
+  }
+  // Strip optional scope/zone ID (e.g., fe80::1%eth0)
+  const zoneIndex = s.indexOf('%');
+  if (zoneIndex !== -1) {
+    s = s.slice(0, zoneIndex);
+  }
+
+  // Handle embedded IPv4 at the end (e.g., ::ffff:192.168.1.1, 64:ff9b::100.64.0.1)
+  const lastColon = s.lastIndexOf(':');
+  if (lastColon !== -1) {
+    const potentialIpv4 = s.slice(lastColon + 1);
+    if (potentialIpv4.includes('.')) {
+      const v4 = parseIpv4(potentialIpv4);
+      if (!v4) return null;
+      const h1 = ((v4[0] << 8) | v4[1]).toString(16);
+      const h2 = ((v4[2] << 8) | v4[3]).toString(16);
+      s = s.slice(0, lastColon + 1) + h1 + ':' + h2;
+    }
+  }
+
+  const doubleColonCount = (s.match(/::/g) || []).length;
+  if (doubleColonCount > 1) return null;
+
+  if (doubleColonCount === 1) {
+    const [leftStr, rightStr] = s.split('::');
+    const leftParts = leftStr ? leftStr.split(':') : [];
+    const rightParts = rightStr ? rightStr.split(':') : [];
+    const missing = 8 - (leftParts.length + rightParts.length);
+    if (missing < 1) return null;
+    const middle = Array(missing).fill('0');
+    const parts = [...leftParts, ...middle, ...rightParts];
+    if (parts.length !== 8) return null;
+    const hextets: number[] = [];
+    for (const p of parts) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(p)) return null;
+      hextets.push(parseInt(p, 16));
+    }
+    return hextets;
+  } else {
+    const parts = s.split(':');
+    if (parts.length !== 8) return null;
+    const hextets: number[] = [];
+    for (const p of parts) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(p)) return null;
+      hextets.push(parseInt(p, 16));
+    }
+    return hextets;
+  }
+}
+
+/**
+ * Checks an IP address (IPv4 or IPv6) against prohibited private, loopback, and special-purpose ranges.
+ */
+export function checkIpProhibition(rawIp: string): IpCheckResult {
+  let clean = rawIp.trim();
+  if (clean.startsWith('[') && clean.endsWith(']')) {
+    clean = clean.slice(1, -1);
+  }
+
+  // Strip port if formatted as [ip]:port
+  const bracketPortMatch = rawIp.trim().match(/^\[([0-9a-fA-F:.]+)\](?::\d+)?$/);
+  if (bracketPortMatch) {
+    clean = bracketPortMatch[1];
+  } else {
+    // Strip port if IPv4 with port, e.g. 100.64.0.1:8080
+    const ipv4PortMatch = clean.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d+$/);
+    if (ipv4PortMatch) {
+      clean = ipv4PortMatch[1];
+    }
+  }
+
+  // Check IPv4
+  const v4 = parseIpv4(clean);
+  if (v4) {
+    const [a, b, c, d] = v4;
+    // 0.0.0.0/8 - Unspecified
+    if (a === 0) {
+      return { isIp: true, prohibited: true, reason: 'Unspecified IP space (0.0.0.0/8) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 10.0.0.0/8 - Private (RFC 1918)
+    if (a === 10) {
+      return { isIp: true, prohibited: true, reason: 'Private IP space (10.0.0.0/8) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 100.64.0.0/10 - Carrier-Grade NAT (RFC 6598: 100.64.0.0 - 100.127.255.255)
+    if (a === 100 && b >= 64 && b <= 127) {
+      return { isIp: true, prohibited: true, reason: 'Carrier-Grade NAT IP space (100.64.0.0/10) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 127.0.0.0/8 - Loopback (RFC 1122)
+    if (a === 127) {
+      return { isIp: true, prohibited: true, reason: 'Loopback IP space is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 169.254.0.0/16 - Link-Local / Cloud Metadata (RFC 3927)
+    if (a === 169 && b === 254) {
+      return { isIp: true, prohibited: true, reason: 'Cloud metadata IP space (169.254.0.0/16) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 172.16.0.0/12 - Private (RFC 1918: 172.16.0.0 - 172.31.255.255)
+    if (a === 172 && b >= 16 && b <= 31) {
+      return { isIp: true, prohibited: true, reason: 'Private IP space (172.16.0.0/12) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 192.0.0.0/24 - IETF Protocol Assignments
+    if (a === 192 && b === 0 && c === 0) {
+      return { isIp: true, prohibited: true, reason: 'IETF Protocol Assignments IP space (192.0.0.0/24) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 192.0.2.0/24 - Documentation TEST-NET-1 (RFC 5737)
+    if (a === 192 && b === 0 && c === 2) {
+      return { isIp: true, prohibited: true, reason: 'Documentation IP space (192.0.2.0/24) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 192.168.0.0/16 - Private (RFC 1918)
+    if (a === 192 && b === 168) {
+      return { isIp: true, prohibited: true, reason: 'Private IP space (192.168.0.0/16) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 198.18.0.0/15 - Benchmarking (RFC 2544 / RFC 5180: 198.18.0.0 - 198.19.255.255)
+    if (a === 198 && (b === 18 || b === 19)) {
+      return { isIp: true, prohibited: true, reason: 'Benchmarking IP space (198.18.0.0/15) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 198.51.100.0/24 - Documentation TEST-NET-2 (RFC 5737)
+    if (a === 198 && b === 51 && c === 100) {
+      return { isIp: true, prohibited: true, reason: 'Documentation IP space (198.51.100.0/24) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 203.0.113.0/24 - Documentation TEST-NET-3 (RFC 5737)
+    if (a === 203 && b === 0 && c === 113) {
+      return { isIp: true, prohibited: true, reason: 'Documentation IP space (203.0.113.0/24) is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 224.0.0.0/4 - Multicast (RFC 5771)
+    if (a >= 224 && a <= 239) {
+      return { isIp: true, prohibited: true, reason: 'Multicast IP space is prohibited.', normalizedIp: v4.join('.') };
+    }
+    // 240.0.0.0/4 - Reserved / Broadcast (RFC 1112 / RFC 919)
+    if (a >= 240) {
+      return { isIp: true, prohibited: true, reason: 'Reserved or broadcast IP space is prohibited.', normalizedIp: v4.join('.') };
+    }
+    return { isIp: true, prohibited: false, normalizedIp: v4.join('.') };
+  }
+
+  // Check IPv6
+  const v6 = parseIpv6(clean);
+  if (v6) {
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = v6;
+
+    // ::/128 - Unspecified
+    if (v6.every(h => h === 0)) {
+      return { isIp: true, prohibited: true, reason: 'Unspecified IPv6 space (::/128) is prohibited.' };
+    }
+    // ::1/128 - Loopback
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && h7 === 1) {
+      return { isIp: true, prohibited: true, reason: 'Loopback IP space is prohibited.' };
+    }
+    // ::ffff:0:0/96 - IPv4-mapped IPv6
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+      const a = (h6 >> 8) & 0xff;
+      const b = h6 & 0xff;
+      const c = (h7 >> 8) & 0xff;
+      const d = h7 & 0xff;
+      const v4Check = checkIpProhibition(`${a}.${b}.${c}.${d}`);
+      if (v4Check.prohibited) {
+        return { isIp: true, prohibited: true, reason: `IPv4-mapped ${v4Check.reason}` };
+      }
+      return { isIp: true, prohibited: false };
+    }
+    // ::0:0/96 - Deprecated IPv4-compatible IPv6
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && (h6 !== 0 || h7 > 1)) {
+      const a = (h6 >> 8) & 0xff;
+      const b = h6 & 0xff;
+      const c = (h7 >> 8) & 0xff;
+      const d = h7 & 0xff;
+      const v4Check = checkIpProhibition(`${a}.${b}.${c}.${d}`);
+      if (v4Check.prohibited) {
+        return { isIp: true, prohibited: true, reason: `IPv4-compatible ${v4Check.reason}` };
+      }
+      return { isIp: true, prohibited: false };
+    }
+    // fc00::/7 - Unique Local Address (ULA private: fc00:: - fdff::)
+    if ((h0 & 0xfe00) === 0xfc00) {
+      return { isIp: true, prohibited: true, reason: 'Private and link-local IPv6 space is prohibited.' };
+    }
+    // fe80::/10 - Link-Local Unicast (fe80:: - febf::)
+    if ((h0 & 0xffc0) === 0xfe80) {
+      return { isIp: true, prohibited: true, reason: 'Private and link-local IPv6 space is prohibited.' };
+    }
+    // 2002::/16 - 6to4 relay (RFC 3056)
+    if (h0 === 0x2002) {
+      return { isIp: true, prohibited: true, reason: 'IPv6 6to4 relay space (2002::/16) is prohibited.' };
+    }
+    // 2001:db8::/32 - Documentation (RFC 3849: 2001:0db8:: - 2001:0db8:ffff:ffff:ffff:ffff:ffff:ffff)
+    if (h0 === 0x2001 && h1 === 0x0db8) {
+      return { isIp: true, prohibited: true, reason: 'IPv6 documentation space (2001:db8::/32) is prohibited.' };
+    }
+    // ff00::/8 - Multicast (RFC 4291)
+    if ((h0 & 0xff00) === 0xff00) {
+      return { isIp: true, prohibited: true, reason: 'Multicast IPv6 space is prohibited.' };
+    }
+    // 100::/64 - Discard-Only Prefix (RFC 6666)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) {
+      return { isIp: true, prohibited: true, reason: 'Discard-only IPv6 space (100::/64) is prohibited.' };
+    }
+    return { isIp: true, prohibited: false };
+  }
+
+  // Not an IP address (could be a hostname)
+  if (clean.toLowerCase() === 'localhost') {
+    return { isIp: false, prohibited: true, reason: 'Localhost and internal hostnames are prohibited.' };
+  }
+
+  return { isIp: false, prohibited: false };
+}
+
+/**
+ * Returns true if the provided string is a private, loopback, or reserved IP address
+ * (including CGNAT, benchmarking, 6to4, and documentation prefixes).
+ */
+export function isPrivateOrReservedIp(ip: string): boolean {
+  return checkIpProhibition(ip).prohibited;
+}
+
+/**
  * Validates a URL and ensures it does not target private or local networks (SSRF guard).
  */
 export function isSafePublicUrl(urlStr: string): { safe: boolean; reason?: string; url?: URL } {
@@ -68,7 +323,7 @@ export function isSafePublicUrl(urlStr: string): { safe: boolean; reason?: strin
 
     const hostname = url.hostname.toLowerCase();
 
-    // Check for loopback, localhost, unspecified, and internal addresses
+    // Check for loopback, localhost, unspecified, and internal hostnames
     if (
       hostname === 'localhost' ||
       hostname === '127.0.0.1' ||
@@ -83,49 +338,10 @@ export function isSafePublicUrl(urlStr: string): { safe: boolean; reason?: strin
       return { safe: false, reason: 'Localhost and internal hostnames are prohibited.' };
     }
 
-    // Check IPv6 link-local and unique local (ULA private) address ranges
-    if (
-      hostname.startsWith('[fe80:') ||
-      hostname.startsWith('[fc') ||
-      hostname.startsWith('[fd')
-    ) {
-      return { safe: false, reason: 'Private and link-local IPv6 space is prohibited.' };
-    }
-
-    // Helper to evaluate IPv4 octets against prohibited ranges
-    const isProhibitedIpv4 = (a: number, b: number): { prohibited: boolean; reason?: string } => {
-      if (a === 0) return { prohibited: true, reason: 'Unspecified IP space (0.0.0.0/8) is prohibited.' };
-      if (a === 10) return { prohibited: true, reason: 'Private IP space (10.0.0.0/8) is prohibited.' };
-      if (a === 127) return { prohibited: true, reason: 'Loopback IP space is prohibited.' };
-      if (a === 169 && b === 254) return { prohibited: true, reason: 'Cloud metadata IP space (169.254.0.0/16) is prohibited.' };
-      if (a === 172 && b >= 16 && b <= 31) return { prohibited: true, reason: 'Private IP space (172.16.0.0/12) is prohibited.' };
-      if (a === 192 && b === 168) return { prohibited: true, reason: 'Private IP space (192.168.0.0/16) is prohibited.' };
-      return { prohibited: false };
-    };
-
-    // Check IPv4-mapped and IPv4-compatible IPv6 addresses (e.g., [::ffff:127.0.0.1], [::ffff:7f00:1])
-    const ipv4MappedRegex = /^\[::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i;
-    const mappedMatch = hostname.match(ipv4MappedRegex);
-    if (mappedMatch) {
-      const high = parseInt(mappedMatch[1], 16);
-      const low = parseInt(mappedMatch[2], 16);
-      const a = (high >> 8) & 0xff;
-      const b = high & 0xff;
-      const check = isProhibitedIpv4(a, b);
-      if (check.prohibited) {
-        return { safe: false, reason: `IPv4-mapped ${check.reason}` };
-      }
-    }
-
-    // Check standard dotted-decimal IPv4 ranges (10.x.x.x, 172.16-31.x.x, 192.168.x.x, 169.254.x.x)
-    const ipv4Regex = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-    const ipMatch = hostname.match(ipv4Regex);
-    if (ipMatch) {
-      const [_, a, b] = ipMatch.map(Number);
-      const check = isProhibitedIpv4(a, b);
-      if (check.prohibited) {
-        return { safe: false, reason: check.reason };
-      }
+    // Comprehensive IP validation (IPv4, IPv6, IPv4-mapped, CGNAT, Benchmarking, 6to4, Documentation)
+    const ipCheck = checkIpProhibition(hostname);
+    if (ipCheck.isIp && ipCheck.prohibited) {
+      return { safe: false, reason: ipCheck.reason || 'Private or reserved IP space is prohibited.' };
     }
 
     return { safe: true, url };
@@ -144,12 +360,21 @@ export interface SafeRedirectFetchResult {
   error?: string;
 }
 
+export type DnsLookupFunction = (hostname: string) => Promise<string[] | { address: string; family?: number }[]>;
+
+export interface DnsValidationResult {
+  safe: boolean;
+  reason?: string;
+  addresses?: string[];
+}
+
 export interface SafeFetchOptions {
   maxRedirects?: number;
   signal?: AbortSignal;
   headers?: Record<string, string>;
   fetchFn?: typeof fetch;
   maxBodyBytes?: number;
+  dnsLookupFn?: DnsLookupFunction;
 }
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 1048576; // 1 MB (1,048,576 bytes)
@@ -295,20 +520,225 @@ export function resolveSafeRedirectTarget(
 }
 
 /**
+ * Resolves a hostname via DNS and validates that ALL resolved IP addresses
+ * are safe, public, non-reserved addresses. Neutralizes DNS-rebinding attacks.
+ */
+export async function validateHostnameDns(
+  hostname: string,
+  dnsLookupFn?: DnsLookupFunction
+): Promise<DnsValidationResult> {
+  const cleanHost = hostname.trim().toLowerCase();
+
+  // If already an IP address, perform immediate IP range check
+  const ipCheck = checkIpProhibition(cleanHost);
+  if (ipCheck.isIp) {
+    if (ipCheck.prohibited) {
+      return {
+        safe: false,
+        reason: ipCheck.reason || 'Prohibited IP address.'
+      };
+    }
+    return { safe: true, addresses: [cleanHost] };
+  }
+
+  // 1. If a custom DNS lookup function is provided (e.g. in unit tests or custom resolvers)
+  if (dnsLookupFn) {
+    try {
+      const records = await dnsLookupFn(cleanHost);
+      const addresses = Array.isArray(records)
+        ? records.map((r: any) => typeof r === 'string' ? r : r.address).filter(Boolean)
+        : [];
+
+      if (addresses.length === 0) {
+        return {
+          safe: false,
+          reason: `DNS resolution for '${cleanHost}' returned no records.`
+        };
+      }
+
+      for (const addr of addresses) {
+        const check = checkIpProhibition(addr);
+        if (check.prohibited) {
+          return {
+            safe: false,
+            reason: `DNS rebinding protection: Hostname '${cleanHost}' resolved to prohibited address ${addr} (${check.reason || 'Private or reserved space'}).`
+          };
+        }
+      }
+
+      return { safe: true, addresses };
+    } catch (err: any) {
+      return {
+        safe: false,
+        reason: `DNS lookup failed for '${cleanHost}': ${err.message}`
+      };
+    }
+  }
+
+  // 2. Node.js environment resolution via dynamic import of node:dns/promises
+  if (typeof process !== 'undefined' && process.versions?.node) {
+    try {
+      const dns = await import('node:dns/promises');
+      const records = await dns.lookup(cleanHost, { all: true });
+
+      if (!records || records.length === 0) {
+        return {
+          safe: false,
+          reason: `DNS resolution for '${cleanHost}' returned no records.`
+        };
+      }
+
+      const addresses = records.map(r => r.address);
+      for (const addr of addresses) {
+        const check = checkIpProhibition(addr);
+        if (check.prohibited) {
+          return {
+            safe: false,
+            reason: `DNS rebinding protection: Hostname '${cleanHost}' resolved to prohibited address ${addr} (${check.reason || 'Private or reserved space'}).`
+          };
+        }
+      }
+
+      return { safe: true, addresses };
+    } catch (err: any) {
+      return {
+        safe: false,
+        reason: `DNS resolution failed for '${cleanHost}': ${err.message}`
+      };
+    }
+  }
+
+  // Fallback for non-Node environments (browser SPA) where client socket creation is restricted by browser sandbox
+  return { safe: true };
+}
+
+/**
+ * Creates a Node.js-based fetch implementation that enforces socket-level DNS verification,
+ * preventing TOCTOU DNS-rebinding attacks while preserving full TLS certificate verification (SNI).
+ */
+export async function createSafeNodeFetch(dnsLookupFn?: DnsLookupFunction): Promise<typeof fetch> {
+  const https = await import('node:https');
+  const http = await import('node:http');
+  const dns = await import('node:dns');
+  const { Readable } = await import('node:stream');
+
+  return async function safeNodeFetch(urlInput: any, init?: any): Promise<Response> {
+    const url = new URL(String(urlInput));
+    const isHttps = url.protocol === 'https:';
+    const client = isHttps ? https : http;
+
+    return new Promise((resolve, reject) => {
+      try {
+        const req = client.request({
+          protocol: url.protocol,
+          hostname: url.hostname,
+          port: url.port ? Number(url.port) : (isHttps ? 443 : 80),
+          path: (url.pathname || '/') + url.search,
+          method: init?.method || 'GET',
+          headers: init?.headers || {},
+          signal: init?.signal,
+          lookup: (hostname: string, opts: any, cb: any) => {
+            if (dnsLookupFn) {
+              Promise.resolve(dnsLookupFn(hostname))
+                .then(records => {
+                  const arr = Array.isArray(records)
+                    ? records.map((r: any) => typeof r === 'string' ? { address: r, family: r.includes(':') ? 6 : 4 } : r)
+                    : [];
+                  if (arr.length === 0) {
+                    return cb(new Error(`DNS resolution returned no records for '${hostname}'.`), '' as any);
+                  }
+                  for (const item of arr) {
+                    const check = checkIpProhibition(item.address);
+                    if (check.prohibited) {
+                      return cb(new Error(`SSRF / DNS rebinding protection: Hostname '${hostname}' resolved to prohibited IP ${item.address} (${check.reason}).`), '' as any);
+                    }
+                  }
+                  if (opts && opts.all) {
+                    cb(null, arr as any);
+                  } else {
+                    cb(null, arr[0]?.address as any, arr[0]?.family || 4);
+                  }
+                })
+                .catch((lookupErr: any) => {
+                  cb(lookupErr, '' as any);
+                });
+              return;
+            }
+
+            dns.lookup(hostname, { all: true }, (err, addresses) => {
+              if (err) return cb(err, '' as any);
+              if (!addresses || addresses.length === 0) {
+                return cb(new Error(`DNS resolution returned no records for '${hostname}'.`), '' as any);
+              }
+              for (const a of addresses) {
+                const check = checkIpProhibition(a.address);
+                if (check.prohibited) {
+                  return cb(new Error(`SSRF / DNS rebinding protection: Hostname '${hostname}' resolved to prohibited IP ${a.address} (${check.reason}).`), '' as any);
+                }
+              }
+              if (opts && opts.all) {
+                cb(null, addresses as any);
+              } else {
+                cb(null, addresses[0].address as any, addresses[0].family);
+              }
+            });
+          }
+        }, (res) => {
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              v.forEach(val => headers.append(k, val));
+            } else if (v !== undefined) {
+              headers.set(k, v);
+            }
+          }
+          const webStream = Readable.toWeb(res as any);
+          const response = new Response(webStream as any, {
+            status: res.statusCode || 200,
+            statusText: res.statusMessage || 'OK',
+            headers
+          });
+          resolve(response);
+        });
+
+        req.on('error', (err) => {
+          reject(err);
+        });
+
+        req.end();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  };
+}
+
+/**
  * Fetches an HTTP resource while actively intercepting and validating all redirect hops against SSRF rules.
  * Uses manual redirect mode so every hop is vetted before transmission.
+ * Fully protects against DNS rebinding, enforces timeout and abort signals, and streams bounded bodies.
  */
 export async function safeFetchWithSsrfGuard(
   initialUrl: string,
   options: SafeFetchOptions = {}
 ): Promise<SafeRedirectFetchResult> {
   const maxRedirects = options.maxRedirects ?? 3;
-  const fetchFn = options.fetchFn ?? fetch;
+  let fetchFn = options.fetchFn;
+
+  if (!fetchFn && typeof process !== 'undefined' && process.versions?.node) {
+    try {
+      fetchFn = await createSafeNodeFetch(options.dnsLookupFn);
+    } catch {
+      fetchFn = fetch;
+    }
+  } else if (!fetchFn) {
+    fetchFn = fetch;
+  }
 
   let currentUrl = initialUrl;
   const visited = new Set<string>();
 
-  // 1. Initial SSRF check
+  // 1. Initial SSRF check (URL format and literal IP range)
   const initialCheck = isSafePublicUrl(currentUrl);
   if (!initialCheck.safe) {
     return {
@@ -321,15 +751,46 @@ export async function safeFetchWithSsrfGuard(
     };
   }
 
+  // 2. Initial DNS check if dnsLookupFn is provided or if executing live in Node environment
+  if (options.dnsLookupFn || (!options.fetchFn && typeof process !== 'undefined' && process.versions?.node)) {
+    const parsed = new URL(currentUrl);
+    const dnsCheck = await validateHostnameDns(parsed.hostname, options.dnsLookupFn);
+    if (!dnsCheck.safe) {
+      return {
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        finalUrl: currentUrl,
+        redirectCount: 0,
+        error: `Security Warning: ${dnsCheck.reason}`
+      };
+    }
+  }
+
   visited.add(currentUrl);
   let redirectCount = 0;
 
   while (true) {
-    const res = await fetchFn(currentUrl, {
-      signal: options.signal,
-      redirect: 'manual',
-      headers: options.headers
-    });
+    let res: Response;
+    try {
+      res = await fetchFn(currentUrl, {
+        signal: options.signal,
+        redirect: 'manual',
+        headers: options.headers
+      });
+    } catch (fetchErr: any) {
+      if (options.signal?.aborted) {
+        throw options.signal.reason || fetchErr;
+      }
+      return {
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        finalUrl: currentUrl,
+        redirectCount,
+        error: `Security Warning: ${fetchErr.message || 'Network request failed.'}`
+      };
+    }
 
     const isRedirect = [301, 302, 303, 307, 308].includes(res.status);
 
@@ -381,6 +842,21 @@ export async function safeFetchWithSsrfGuard(
         redirectCount,
         error: `Security Warning: ${redirectCheck.reason || 'Invalid redirect target.'}`
       };
+    }
+
+    if (options.dnsLookupFn || (!options.fetchFn && typeof process !== 'undefined' && process.versions?.node)) {
+      const nextParsed = new URL(redirectCheck.nextUrl);
+      const redirectDnsCheck = await validateHostnameDns(nextParsed.hostname, options.dnsLookupFn);
+      if (!redirectDnsCheck.safe) {
+        return {
+          ok: false,
+          status: 400,
+          statusText: 'Bad Request',
+          finalUrl: redirectCheck.nextUrl,
+          redirectCount,
+          error: `Security Warning: ${redirectDnsCheck.reason}`
+        };
+      }
     }
 
     if (visited.has(redirectCheck.nextUrl)) {
@@ -526,8 +1002,8 @@ export function verifyConfirmationEmail(
 
   if (hasCompany && (hasPhrase || hasRole)) {
     // Attempt to extract reference ID (e.g., REQ-12345, APP-9872, #83921)
-    const refMatch = emailBodyOrSubject.match(/(?:ref|req|app|id|submission|confirmation)\s*(?:#|no\.?|id|code)?\s*[:\-]?\s*([A-Z0-9\-_]{4,16})/i);
-    const referenceNumber = refMatch ? refMatch[1] : `REF-${Math.floor(100000 + Math.random() * 900000)}`;
+    const refMatch = emailBodyOrSubject.match(/\b(?:req(?:uisition)?|ref(?:erence)?|app(?:lication)?|id|confirmation)\b\s*(?:number|no\.?|id|code)?\s*(?:is|[:#\-])?\s*#?([A-Za-z0-9\-_]*\d+[A-Za-z0-9\-_]*)\b/i);
+    const referenceNumber = refMatch ? refMatch[1].toUpperCase() : `REF-${Math.floor(100000 + Math.random() * 900000)}`;
 
     // Extract snippet
     const snippetIndex = Math.max(0, text.indexOf(comp));
@@ -831,7 +1307,7 @@ export function matchJobEmailEvent(
   }
 
   // Extract reference number heuristic if present (e.g., REQ-1234, APP-5678, #9281)
-  const refMatch = combined.match(/(?:req|ref|app|id|submission|requisition)\s*[:#\-]?\s*([a-z0-9\-_]{4,16})/i);
+  const refMatch = combined.match(/\b(?:req(?:uisition)?|ref(?:erence)?|app(?:lication)?|id|confirmation)\b\s*(?:number|no\.?|id|code)?\s*(?:is|[:#\-])?\s*#?([A-Za-z0-9\-_]*\d+[A-Za-z0-9\-_]*)\b/i);
   const detectedRef = refMatch ? refMatch[1].toUpperCase() : undefined;
 
   // Evidence snippet
@@ -1651,3 +2127,232 @@ export function parseJobPostingHtml(rawHtml: string): JobExtractionResult {
     spaDetected: isSpa
   };
 }
+
+// ============================================================================
+// Task 4A: Safe Resume Text Normalization & ATS Layout Trap Detection
+// ============================================================================
+
+export const MAX_RESUME_INPUT_CHARS = 30000;
+
+export interface CleanResumeResult {
+  sanitizedText: string;
+  detectedSections: string[];
+  wordCount: number;
+  hasLayoutTraps: boolean;
+}
+
+/**
+ * Detects common ATS layout risks such as multi-column structures,
+ * repeated pipe separators (e.g. markdown tables), or heavy tab alignment.
+ */
+export function detectAtsLayoutTraps(raw: string): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+
+  // Box-drawing characters indicative of ASCII art or graphic frames
+  if (/[─│┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬]/.test(raw)) return true;
+
+  // Markdown or ASCII table boundary markers e.g. |---| or +---+
+  if (/\|[-:]+\||\+[-+]+\+/.test(raw)) return true;
+
+  // High overall tab count (indicative of multi-column tabbed resume templates)
+  const totalTabs = (raw.match(/\t/g) || []).length;
+  if (totalTabs >= 4) return true;
+
+  const lines = raw.split(/\r?\n/);
+  for (const line of lines) {
+    // 2 or more tabs in a single line strongly indicates column layout
+    const tabCount = (line.match(/\t/g) || []).length;
+    if (tabCount >= 2) return true;
+
+    // 3 or more pipes in a single line indicates a table row
+    // (1 or 2 pipes is common in contact lines: e.g. email | phone | city)
+    const pipeCount = (line.match(/\|/g) || []).length;
+    if (pipeCount >= 3) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Common resume section heading matchers.
+ * Standalone lines matching these canonical headings are detected without inventing missing sections.
+ */
+const CANONICAL_SECTION_PATTERNS: Array<{ canonical: string; pattern: RegExp }> = [
+  { canonical: 'Summary', pattern: /^(?:professional\s+|executive\s+)?(?:summary|profile|about\s+me)$/i },
+  { canonical: 'Experience', pattern: /^(?:work\s+|professional\s+|employment\s+)?(?:experience|history)$/i },
+  { canonical: 'Education', pattern: /^(?:academic\s+)?(?:education|background|history)$/i },
+  { canonical: 'Skills', pattern: /^(?:core\s+|technical\s+|key\s+)?(?:skills|competencies|technologies)$/i },
+  { canonical: 'Projects', pattern: /^(?:key\s+|personal\s+|notable\s+)?projects$/i },
+  { canonical: 'Certifications', pattern: /^(?:licenses\s+&?\s+)?certifications?$|^certificates?$/i },
+  { canonical: 'Publications', pattern: /^publications?$/i },
+  { canonical: 'Awards', pattern: /^(?:honors\s+&?\s+)?awards?$|^honors?$/i },
+  { canonical: 'Volunteering', pattern: /^volunteer(?:ing|\s+experience)?$/i },
+  { canonical: 'Languages', pattern: /^languages?$/i }
+];
+
+/**
+ * Pure TypeScript helper that normalizes resume text without altering factual content.
+ * 
+ * Behavior:
+ * - Truncates input exceeding MAX_RESUME_INPUT_CHARS (30,000 chars) safely and deterministically.
+ * - Handles empty or whitespace-only input safely.
+ * - Strips zero-width characters and normalizes Unicode space variants (NBSP, thin space, etc.).
+ * - Normalizes smart quotes and Unicode dash/minus variants to standard ASCII equivalents.
+ * - Normalizes line endings (CRLF/CR -> LF) and collapses excessive blank lines (max 2 consecutive).
+ * - Cleans layout noise (e.g. repeated decorative dividers like "----" or "====").
+ * - Detects common ATS layout risks (tables, multi-column tabs, repeated pipes).
+ * - Identifies standard resume section headings in order of appearance without inventing missing sections.
+ * - Computes a documented word count from non-empty whitespace tokens.
+ * - Strictly preserves factual names, employers, dates, numbers, credentials, and contact details.
+ * - Does not evaluate code or HTML.
+ */
+export function cleanResumeDocumentText(raw: string): CleanResumeResult {
+  if (!raw || typeof raw !== 'string') {
+    return {
+      sanitizedText: '',
+      detectedSections: [],
+      wordCount: 0,
+      hasLayoutTraps: false
+    };
+  }
+
+  // 1. Enforce size limit policy: safely truncate input exceeding 30,000 characters
+  const boundedInput = raw.length > MAX_RESUME_INPUT_CHARS
+    ? raw.slice(0, MAX_RESUME_INPUT_CHARS)
+    : raw;
+
+  // 2. Detect ATS layout traps on bounded input before stripping structural tabs/pipes
+  const hasLayoutTraps = detectAtsLayoutTraps(boundedInput);
+
+  // 3. Normalize Unicode spaces, zero-width characters, quotes, dashes, and line breaks
+  let cleaned = boundedInput
+    // Replace zero-width spacing noise (U+200B zero-width space, U+FEFF BOM, U+2060 word joiner)
+    // with space to prevent word concatenation in PDF/text extracts, while strictly preserving
+    // U+200C (ZWNJ) and U+200D (ZWJ) which are meaningful in Indic scripts and emoji sequences.
+    .replace(/[\u200B\uFEFF\u2060]/g, ' ')
+    // Normalize non-breaking spaces and Unicode space variants to standard ASCII space
+    .replace(/[\u00A0\u202F\u2000-\u200A\u3000]/g, ' ')
+    // Normalize smart single quotes / apostrophes / primes
+    .replace(/[\u2018\u2019\u201A\u201B\u2032\u02BC]/g, "'")
+    // Normalize smart double quotes / guillemets
+    .replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB]/g, '"')
+    // Normalize Unicode dash variants (en-dash, em-dash, minus, horizontal bar) to standard hyphen
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    // Normalize line endings to standard Unix LF
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+
+  // 4. Remove decorative repetitive divider lines (e.g., "--------", "========", "********")
+  cleaned = cleaned.replace(/^[ \t]*[-=_*~]{4,}[ \t]*$/gm, '');
+
+  // 5. Normalize whitespace within lines: replace tabs with space, collapse multi-spaces
+  cleaned = cleaned.replace(/\t+/g, ' ');
+  cleaned = cleaned.replace(/[^\S\r\n]{2,}/g, ' ');
+
+  // 6. Clean trailing whitespace per line and collapse 3+ newlines to standard double newline
+  cleaned = cleaned
+    .split('\n')
+    .map(line => line.trimEnd())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  // 7. Word count calculated consistently on sanitized text
+  const words = cleaned.length === 0 ? [] : cleaned.split(/\s+/).filter(Boolean);
+  const wordCount = words.length;
+
+  // 8. Identify common resume section headings in order of appearance without fabrication
+  const detectedSections: string[] = [];
+  const lines = cleaned.split('\n');
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    // Section headers are standalone short lines (<= 40 chars, <= 5 words, no sentence period)
+    if (trimmed.length >= 3 && trimmed.length <= 40 && !trimmed.endsWith('.')) {
+      const strippedHeader = trimmed.replace(/:$/, '').trim();
+      for (const { canonical, pattern } of CANONICAL_SECTION_PATTERNS) {
+        if (pattern.test(strippedHeader)) {
+          if (!detectedSections.includes(canonical)) {
+            detectedSections.push(canonical);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    sanitizedText: cleaned,
+    detectedSections,
+    wordCount,
+    hasLayoutTraps
+  };
+}
+
+/**
+ * Lightweight, zero-dependency in-memory Sliding Window Rate Limiter
+ * for server-side API abuse protection and DoS defense.
+ */
+export interface RateLimiterOptions {
+  windowMs: number;
+  maxRequests: number;
+}
+
+export interface RateLimitCheckResult {
+  allowed: boolean;
+  remaining: number;
+  resetTimeMs: number;
+  totalRequests: number;
+}
+
+export class SlidingWindowRateLimiter {
+  private requests: Map<string, number[]> = new Map();
+  private readonly windowMs: number;
+  private readonly maxRequests: number;
+
+  constructor(options: RateLimiterOptions) {
+    if (options.windowMs <= 0 || options.maxRequests <= 0) {
+      throw new Error('windowMs and maxRequests must be positive integers');
+    }
+    this.windowMs = options.windowMs;
+    this.maxRequests = options.maxRequests;
+  }
+
+  public check(key: string, now: number = Date.now()): RateLimitCheckResult {
+    const windowStart = now - this.windowMs;
+    const existing = this.requests.get(key) || [];
+    const validTimestamps = existing.filter(t => t > windowStart);
+
+    if (validTimestamps.length >= this.maxRequests) {
+      this.requests.set(key, validTimestamps);
+      return {
+        allowed: false,
+        remaining: 0,
+        resetTimeMs: (validTimestamps[0] || now) + this.windowMs,
+        totalRequests: validTimestamps.length
+      };
+    }
+
+    validTimestamps.push(now);
+    this.requests.set(key, validTimestamps);
+    return {
+      allowed: true,
+      remaining: this.maxRequests - validTimestamps.length,
+      resetTimeMs: now + this.windowMs,
+      totalRequests: validTimestamps.length
+    };
+  }
+
+  public reset(key?: string): void {
+    if (key) {
+      this.requests.delete(key);
+    } else {
+      this.requests.clear();
+    }
+  }
+
+  public size(): number {
+    return this.requests.size;
+  }
+}
+
